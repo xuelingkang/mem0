@@ -202,3 +202,6 @@ testing.ipynb
 
 # 本地数据备份（含记忆数据，不入库）
 backups/
+
+# 看板 worktree 卡的临时检出（由 kanban dispatcher 创建）
+.worktrees/
