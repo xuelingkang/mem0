@@ -26,7 +26,7 @@ services:
         condition: service_started
         required: false
     command: >
-      sh -c "rm -rf /usr/local/lib/python3.12/site-packages/mem0 && cp -r /opt/mem0-src /usr/local/lib/python3.12/site-packages/mem0 && alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000"
+      sh -c "rm -rf /usr/local/lib/python3.12/site-packages/mem0 && cp -r /opt/mem0-src /usr/local/lib/python3.12/site-packages/mem0 && alembic upgrade head && exec uvicorn main:app --host 0.0.0.0 --port 8000"
     environment:
       - PYTHONDONTWRITEBYTECODE=1
       - PYTHONUNBUFFERED=1
@@ -68,15 +68,16 @@ services:
       - MEM0_GRAPH_CIRCUIT_COOLDOWN_SECONDS=${MEM0_GRAPH_CIRCUIT_COOLDOWN_SECONDS:-}
       - MEM0_GRAPH_REQUEST_TIMEOUT_SECONDS=${MEM0_GRAPH_REQUEST_TIMEOUT_SECONDS:-}
 
-  falkordb:
-    image: falkordb/falkordb:latest
+  falkordb-local-8e743e2d01f9:
+    image: mem0-falkordb:sha256-f965a34444aee2af98282e9f4b7b8f20b061d732dbf52a97aa94da8de0f1afbb
+    pull_policy: never
     restart: unless-stopped
     networks:
       - mem0_network
     # Internal-only: no host port published (the graph is reached through the bridge).
-    mem_limit: 384m
+    mem_limit: 1g
     volumes:
-      - falkordb_data:/data
+      - graph_data:/var/lib/falkordb/data
 
   graph-bridge:
     build: ./graph-bridge
@@ -87,7 +88,7 @@ services:
     env_file:
       - .env
     environment:
-      - FALKORDB_HOST=falkordb
+      - FALKORDB_HOST=falkordb-local-8e743e2d01f9
       - FALKORDB_PORT=6379
       # 存量回填的数据面：回填直读事实主存（Qdrant），读面口径与 mem0 侧一致。
       - QDRANT_HOST=${QDRANT_HOST:-qdrant}
@@ -105,7 +106,7 @@ services:
       - EMBEDDER_DIMS=${EMBEDDER_EMBEDDING_DIMS:-2048}
       - SEMAPHORE_LIMIT=1
     depends_on:
-      - falkordb
+      - falkordb-local-8e743e2d01f9
 
   postgres:
       image: pgvector/pgvector:pg17
@@ -162,7 +163,9 @@ volumes:
   postgres_db:
   mem0_history:
   qdrant_data:
-  falkordb_data:
+  graph_data:
+    external: true
+    name: mem0_local_graph_47eda91acbc1
 
 networks:
   mem0_network:

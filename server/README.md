@@ -20,6 +20,10 @@ cp .env.example .env
 # Edit .env — at minimum set POSTGRES_PASSWORD and OPENAI_API_KEY
 ```
 
+Mem0 and graph-bridge share the host Ollama endpoint (`EMBEDDER_BASE_URL`) and use `qwen3-embedding:4b` with 2048 dimensions. Both containers need access to the host endpoint. Set `QDRANT_COLLECTION_NAME=memories_qwen3_4b` and `MEM0_GRAPH_ENABLED=true` for the local graph deployment. LLM credentials are configured separately.
+
+Compose mounts the external volume `mem0_local_graph_47eda91acbc1` at `/var/lib/falkordb/data`. Verify the volume and the locally pinned FalkorDB image with `docker volume inspect mem0_local_graph_47eda91acbc1` and `docker compose config --images` before deployment. Use a single FalkorDB instance per volume. A service rename requires stopping the existing instance first.
+
 ### Agent-first
 
 Run one command; the terminal prints the admin email, password, and first API key.

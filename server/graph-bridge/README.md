@@ -62,7 +62,7 @@ LLM 抽取主导（实测中位 20.5s），故全量 4105 条 ≈ 20+ 小时串�
 | --- | --- | --- |
 | `FALKORDB_HOST` / `FALKORDB_PORT` | `falkordb` / `6379` | 图库地址 |
 | `QDRANT_HOST` / `QDRANT_PORT` | `qdrant` / `6333` | 事实主存地址（回填读取用；与 mem0 侧 `QDRANT_*` 同源） |
-| `QDRANT_COLLECTION_NAME` | `memories` | 事实主存集合名（本部署为 `memories_2048`） |
+| `QDRANT_COLLECTION_NAME` | `memories` | 事实主存集合名（本部署为 `memories_qwen3_4b`，使用宿主机 Ollama 的 `qwen3-embedding:4b`，2048 维） |
 | `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 空 / 空 / `gpt-5-mini` | 抽取管道使用的 LLM（走 OpenAI 兼容的 `/chat/completions` 结构化输出通道） |
 | `EMBEDDER_API_KEY` / `EMBEDDER_BASE_URL` / `EMBEDDER_MODEL` / `EMBEDDER_DIMS` | 回落 `LLM_*` / `text-embedding-3-small` / `1024` | 事实向量化用的 embedder |
 | `SEMAPHORE_LIMIT` | `1` | 并发上限，默认串行入图 |
