@@ -2,9 +2,12 @@
 """写入路径实测：新增与更新各自给点写上什么样的 `bm25` 稀疏向量（真实 fastembed 编码器）。
 
 在本地目录 Qdrant 上按存储层的真实入口走三条写路径：
-  * `Qdrant.insert`（新增）—— 批量编码，写稠密向量与 `bm25`；
-  * `Qdrant.update(vector, payload)`（含向量的全量更新）—— 稀疏向量随文本重算；
-  * `Qdrant.update(payload)`（仅 payload）—— 稀疏向量不重算，正文与稀疏向量会不一致。
+  * `Qdrant.insert`（新增）—— 批量编码（中文先经 jieba 切分），写稠密向量、`bm25`
+    与编码字段 `bm25_encoding` / `bm25_source_hash`；
+  * `Qdrant.update(vector, payload)`（含向量的全量更新）—— 稀疏向量随文本重算，
+    编码字段随新文本更新；
+  * `Qdrant.update(payload)`（仅 payload）—— 稀疏向量不重算，源文本摘要与正文不一致，
+    回填按摘要差异识别并重算。
 
 用法：
     python bm25_write_probe.py
@@ -27,6 +30,7 @@ for entry in (str(_REPO_ROOT), str(_HERE)):
 
 from bm25_backfill_probe import make_encoder  # noqa: E402
 
+from mem0.utils import bm25_tokenization as bm25_text  # noqa: E402
 from mem0.vector_stores.qdrant import Qdrant  # noqa: E402
 
 DIMS = 8
@@ -47,7 +51,14 @@ def sparse_state(store, point_id):
         "dense": [round(float(v), 3) for v in vectors.get("", [])],
         "bm25_nnz": None if sparse is None else len(sparse.indices),
         "bm25_indices": None if sparse is None else sorted(int(i) for i in sparse.indices),
+        "encoding": record.payload.get(bm25_text.BM25_ENCODING_FIELD),
+        "source_hash_matches_data": record.payload.get(bm25_text.BM25_SOURCE_HASH_FIELD)
+        == bm25_text.source_hash(record.payload.get("data", "")),
     }
+
+
+def hits(store, query):
+    return [hit.payload.get("data") for hit in (store.keyword_search(query, top_k=5) or [])]
 
 
 def main():
@@ -60,11 +71,16 @@ def main():
     unit = lambda index: [1.0 if position == index else 0.0 for position in range(DIMS)]  # noqa: E731
     store.insert(vectors=[unit(0), unit(1)], payloads=[{"data": t} for t in texts], ids=ids)
     emit({"probe": "insert", "points": [sparse_state(store, point_id) for point_id in ids]})
-    emit({
-        "probe": "keyword_search_after_insert",
-        "query": "MEM0_DECAY_ENABLED",
-        "hits": [hit.payload.get("data") for hit in (store.keyword_search("mem0_decay_enabled", top_k=5) or [])],
-    })
+    emit(
+        {
+            "probe": "keyword_search_after_insert",
+            "queries": {
+                "identifier": {"query": "MEM0_DECAY_ENABLED", "hits": hits(store, "MEM0_DECAY_ENABLED")},
+                "zh_partial": {"query": "重新挂载数据卷", "hits": hits(store, "重新挂载数据卷")},
+                "zh_other_volume": {"query": "重新挂载日志卷", "hits": hits(store, "重新挂载日志卷")},
+            },
+        }
+    )
 
     before = sparse_state(store, ids[0])
     store.update(

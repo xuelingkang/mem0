@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
-"""同一标注集上的纯向量与混合检索对比（走 `Memory.search`，即 `/search` 调用的同一入口）。
+"""三种编码模式在同一标注集上的检索对比（走 `Memory.search`，即 `/search` 调用的同一入口）。
 
-两份同源集合：`vector_only` 是存量形态（点有稠密向量、无稀疏向量），`hybrid` 在它之上跑过
-`backfill_bm25`。两份集合用同一批查询、同一 top_k、同一过滤条件，逐条记录命中与耗时，按
-类别汇总 Recall@5 / MRR；随后跑四项回归：租户隔离、时间过滤、降级、图谱联动。
+三份同源集合共用同一批稠密向量与 payload：
+
+  * `vector_only`：点只有稠密向量（存量形态，编码器不可用）；
+  * `bm25_v1`：回填用旧规则（不切分中文，编码版本 1）写出 `bm25` 稀疏向量；
+  * `bm25_v2`：回填用当前规则（jieba 切分中文，编码版本 2）写出 `bm25` 稀疏向量。
+
+`bm25_v1` 由把 `bm25_tokenization.prepare_bm25_text` 换回恒等函数、版本号设为 1 得到，
+与切分前的编码行为一致；查询侧在同一 profile 下运行，`keyword_search` 的版本过滤条件
+随之指向对应版本。每条查询同时记录 `Memory.search` 的名次与耗时、直接调用
+`keyword_search` 的关键词一路名次（证明纯中文关键词独立命中），按类别汇总
+Recall@5 / MRR / 耗时与排序变化；随后在 v2 上跑四项回归：租户隔离、时间过滤、
+降级、图谱联动，以及新增/更新写入路径的编码一致性。
 
 用法：
     python bm25_eval_probe.py --env-file <仓库>/server/.env
@@ -12,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import os
@@ -42,6 +52,8 @@ from mem0.configs.embeddings.base import BaseEmbedderConfig  # noqa: E402
 from mem0.embeddings.openai import OpenAIEmbedding  # noqa: E402
 from mem0.memory import main as memory_main  # noqa: E402
 from mem0.memory.main import Memory  # noqa: E402
+from mem0.utils import bm25_tokenization as bm25_text  # noqa: E402
+from mem0.utils.lemmatization import lemmatize_for_bm25  # noqa: E402
 
 DIMS = 2048
 TOP_K = 5
@@ -69,6 +81,23 @@ def load_env(path):
             key, _, value = line.partition("=")
             values[key.strip()] = value.strip()
     return values
+
+
+@contextlib.contextmanager
+def encoding_profile(version, prepare):
+    """临时切换编码规则（版本号 + 文本预处理），模拟旧版编码与当前编码。"""
+    saved = (bm25_text.BM25_ENCODING_VERSION, bm25_text.prepare_bm25_text)
+    bm25_text.BM25_ENCODING_VERSION = version
+    bm25_text.prepare_bm25_text = prepare
+    try:
+        yield
+    finally:
+        bm25_text.BM25_ENCODING_VERSION, bm25_text.prepare_bm25_text = saved
+
+
+def identity_prepare(text):
+    """旧编码规则：不做中文切分，原样交给 fastembed。"""
+    return text
 
 
 def build_memory(path, env, *, collection="memories", graph_enabled=False):
@@ -123,7 +152,17 @@ def search_ids(memory, query, *, filters, top_k=TOP_K, **kwargs):
     return [item["id"] for item in results], results, elapsed
 
 
-def evaluate(memory, id_to_key, queries, *, filters):
+def keyword_rank(memory, query, target_id, *, filters, top_k=TOP_K):
+    """直接调 `keyword_search`：关键词一路自己的名次（不含语义分）。"""
+    hits = memory.vector_store.keyword_search(lemmatize_for_bm25(query), top_k=top_k, filters=filters)
+    if hits is None:
+        return None, 0
+    ids = [str(hit.id) for hit in hits]
+    rank = ids.index(target_id) + 1 if target_id in ids else None
+    return rank, len(ids)
+
+
+def evaluate(memory, id_to_key, queries, *, filters, with_keyword_channel=False):
     """逐条查询取 top_k、算命中与耗时；每条查询重复多次取中位数耗时。"""
     rows = []
     for spec in queries:
@@ -134,6 +173,11 @@ def evaluate(memory, id_to_key, queries, *, filters):
         target_id = as_uuid(spec["target"])
         rank = ids.index(target_id) + 1 if target_id in ids else None
         top = results[0] if results else {}
+        kw_rank, kw_hits = (
+            keyword_rank(memory, spec["query"], target_id, filters=filters)
+            if with_keyword_channel
+            else (None, 0)
+        )
         rows.append(
             {
                 "key": spec["key"],
@@ -144,18 +188,18 @@ def evaluate(memory, id_to_key, queries, *, filters):
                 "rr": (1.0 / rank) if rank else 0.0,
                 "top1": id_to_key.get(ids[0]) if ids else None,
                 "latency_ms": round(statistics.median(timings), 2),
-                "bm25_score_top": round(
-                    (top.get("score_details") or {}).get("bm25_score", 0.0), 4
-                ),
+                "bm25_score_top": round((top.get("score_details") or {}).get("bm25_score", 0.0), 4),
                 "max_possible": round((top.get("score_details") or {}).get("max_possible_score", 0.0), 2),
-                "graph_status": top.get("graph_status"),
+                "keyword_rank": kw_rank,
+                "keyword_hits": kw_hits,
             }
         )
     return rows
 
 
 def summarise(rows):
-    """按类别与整体汇总 Recall@5 / MRR / 耗时中位数。"""
+    """按类别与整体汇总 Recall@5 / MRR / 耗时 / 关键词一路命中。"""
+
     def bucket(subset):
         if not subset:
             return {}
@@ -165,6 +209,8 @@ def summarise(rows):
             "mrr": round(sum(r["rr"] for r in subset) / len(subset), 3),
             "latency_ms_median": round(statistics.median([r["latency_ms"] for r in subset]), 2),
             "bm25_signal_queries": sum(1 for r in subset if r["bm25_score_top"] > 0),
+            "keyword_channel_top5": sum(1 for r in subset if r["keyword_rank"] is not None),
+            "keyword_channel_rank1": sum(1 for r in subset if r["keyword_rank"] == 1),
         }
 
     categories = sorted({row["category"] for row in rows})
@@ -174,10 +220,23 @@ def summarise(rows):
     }
 
 
+def rank_changes(rows_v, rows_new):
+    """逐条比较两模式的名次变化：改善 / 变差 / 不变（未进 top_k 记作缺失）。"""
+    improved, degraded, same = [], [], 0
+    for old, new in zip(rows_v, rows_new):
+        old_rank = old["rank"] if old["rank"] is not None else TOP_K + 1
+        new_rank = new["rank"] if new["rank"] is not None else TOP_K + 1
+        if new_rank < old_rank:
+            improved.append({"key": old["key"], "from": old["rank"], "to": new["rank"]})
+        elif new_rank > old_rank:
+            degraded.append({"key": old["key"], "from": old["rank"], "to": new["rank"]})
+        else:
+            same += 1
+    return {"improved": improved, "degraded": degraded, "unchanged": same}
+
+
 def store_micro_latency(memory, query, filters, repeats=5):
     """存储侧耗时：稠密检索与关键词检索各取中位数（不含嵌入与打分）。"""
-    from mem0.utils.lemmatization import lemmatize_for_bm25
-
     vector = memory.embedding_model.embed(query, "search")
     lemmatized = lemmatize_for_bm25(query)
     dense_times, sparse_times = [], []
@@ -194,6 +253,67 @@ def store_micro_latency(memory, query, filters, repeats=5):
     }
 
 
+def check_write_path(workdir, env, embedder, scope_a):
+    """新增与更新路径用同一编码规则：写入即带版本与源文本摘要，中文局部查询能命中。"""
+    path = os.path.join(workdir, "write_path")
+    memory = build_memory(path, env)
+    encoder = make_encoder()
+    memory.vector_store._bm25_encoder = encoder
+    text = "巡检补充：容器重启后要重新挂载数据卷，否则历史库读取会失败。"
+    point_id = as_uuid("write_new_doc")
+    memory.vector_store.insert(
+        vectors=[embedder.embed(text, "add")],
+        payloads=[{"data": text, "text_lemmatized": lemmatize_for_bm25(text), "user_id": corpus.TENANT_A}],
+        ids=[point_id],
+    )
+    record = memory.vector_store.client.retrieve(
+        collection_name=memory.vector_store.collection_name, ids=[point_id], with_payload=True, with_vectors=True
+    )[0]
+    inserted = {
+        "encoding": record.payload.get(bm25_text.BM25_ENCODING_FIELD),
+        "source_hash_ok": record.payload.get(bm25_text.BM25_SOURCE_HASH_FIELD) == bm25_text.source_hash(text),
+        "has_bm25": bool(list(record.vector.get("bm25").indices)),
+    }
+    rank_before, _ = keyword_rank(memory, "重新挂载数据卷", point_id, filters=scope_a)
+
+    new_text = "巡检补充：容器重启后要重新挂载证书卷，否则握手会失败。"
+    memory.vector_store.update(
+        vector_id=point_id,
+        vector=embedder.embed(new_text, "add"),
+        payload={"data": new_text, "text_lemmatized": lemmatize_for_bm25(new_text), "user_id": corpus.TENANT_A},
+    )
+    record = memory.vector_store.client.retrieve(
+        collection_name=memory.vector_store.collection_name, ids=[point_id], with_payload=True, with_vectors=True
+    )[0]
+    updated = {
+        "encoding": record.payload.get(bm25_text.BM25_ENCODING_FIELD),
+        "source_hash_ok": record.payload.get(bm25_text.BM25_SOURCE_HASH_FIELD) == bm25_text.source_hash(new_text),
+        "text_updated": record.payload.get("data") == new_text,
+    }
+    old_rank, _ = keyword_rank(memory, "重新挂载数据卷", point_id, filters=scope_a)
+    new_rank, _ = keyword_rank(memory, "重新挂载证书卷", point_id, filters=scope_a)
+    return {
+        "probe": "write_path",
+        "inserted": inserted,
+        "keyword_rank_after_insert": rank_before,
+        "updated": updated,
+        "keyword_rank_old_text_after_update": old_rank,
+        "keyword_rank_new_text_after_update": new_rank,
+    }
+
+
+def check_version_isolation(hybrid_v1):
+    """版本混用守卫：查询按当前版本过滤，旧版本（v1）写出的点不会被关键词一路命中。"""
+    scope_a = {"user_id": corpus.TENANT_A}
+    hits = hybrid_v1.vector_store.keyword_search(lemmatize_for_bm25("重新挂载数据卷"), top_k=5, filters=scope_a)
+    return {
+        "probe": "version_isolation",
+        "query_version": bm25_text.BM25_ENCODING_VERSION,
+        "legacy_collection_coverage": scan_coverage(hybrid_v1.vector_store.client, "memories"),
+        "legacy_keyword_hits": None if hits is None else [str(hit.id) for hit in hits],
+    }
+
+
 def check_tenant_isolation(hybrid, id_to_key, scope_a, scope_b):
     """租户隔离：两个租户共用标识符，混合检索不得把另一租户的点带进结果或加分。"""
     ids_a, results_a, _ = search_ids(hybrid, "MEM0_DECAY_ENABLED 控制什么", filters=scope_a, top_k=10)
@@ -201,7 +321,10 @@ def check_tenant_isolation(hybrid, id_to_key, scope_a, scope_b):
     b_ids = {as_uuid(doc["key"]) for doc in corpus.CORPUS if doc.get("user_id") == corpus.TENANT_B}
     a_ids = {as_uuid(doc["key"]) for doc in corpus.CORPUS if doc.get("user_id", corpus.TENANT_A) == corpus.TENANT_A}
     scored_a = [
-        {"key": id_to_key.get(item["id"]), "bm25_score": round((item.get("score_details") or {}).get("bm25_score", 0.0), 4)}
+        {
+            "key": id_to_key.get(item["id"]),
+            "bm25_score": round((item.get("score_details") or {}).get("bm25_score", 0.0), 4),
+        }
         for item in results_a
     ]
     bm25_keys = [entry["key"] for entry in scored_a if entry["bm25_score"] > 0]
@@ -215,8 +338,8 @@ def check_tenant_isolation(hybrid, id_to_key, scope_a, scope_b):
         "a_ids_in_tenant_a": set(ids_a) <= a_ids,
         "b_ids_in_tenant_b": set(ids_b) <= b_ids,
         "bm25_scored_keys_tenant_a": bm25_keys,
-        "bm25_scored_keys_all_tenant_a": set(bm25_keys) <= {doc["key"] for doc in corpus.CORPUS
-                                                            if doc.get("user_id", corpus.TENANT_A) == corpus.TENANT_A},
+        "bm25_scored_keys_all_tenant_a": set(bm25_keys)
+        <= {doc["key"] for doc in corpus.CORPUS if doc.get("user_id", corpus.TENANT_A) == corpus.TENANT_A},
     }
 
 
@@ -240,7 +363,7 @@ def check_time_filter(vector_only, hybrid, scope_a):
 
 
 def check_degradation(vector_only, hybrid, id_to_key, scope_a, workdir, env, embedder):
-    """降级：编码器不可用、集合没有稀疏槽位、稀疏查询报错，三种情况都不影响语义检索。"""
+    """降级：编码器不可用、集合没有稀疏槽位、稀疏查询报错、jieba 缺失，都不影响语义检索。"""
     query = "MEM0_DECAY_ENABLED 控制什么"
     baseline_ids, _, _ = search_ids(vector_only, query, filters=scope_a, top_k=10)
 
@@ -250,7 +373,6 @@ def check_degradation(vector_only, hybrid, id_to_key, scope_a, workdir, env, emb
     ids_no_encoder, results_no_encoder, _ = search_ids(hybrid, query, filters=scope_a, top_k=10)
     bm25_scores = [round((item.get("score_details") or {}).get("bm25_score", 0.0), 4) for item in results_no_encoder]
     max_possible = (results_no_encoder[0].get("score_details") or {}).get("max_possible_score")
-    # 恢复编码器
     hybrid.vector_store._bm25_encoder = hybrid_encoder
 
     # (b) 集合没有 bm25 槽位（早于混合检索建的库）
@@ -277,6 +399,17 @@ def check_degradation(vector_only, hybrid, id_to_key, scope_a, workdir, env, emb
     ids_sparse_error, results_sparse_error, _ = search_ids(hybrid, query, filters=scope_a, top_k=10)
     hybrid.vector_store.client.query_points = original_query_points
 
+    # (d) jieba 缺失：编码器装配拒绝启用，检索与纯向量逐条相同
+    original_available = bm25_text.tokenizer_available
+    bm25_text.tokenizer_available = lambda: False
+    hybrid.vector_store._bm25_encoder = None
+    try:
+        ids_no_jieba, results_no_jieba, _ = search_ids(hybrid, query, filters=scope_a, top_k=10)
+        keyword_after = hybrid.vector_store.keyword_search("重新挂载数据卷", top_k=5, filters=scope_a)
+    finally:
+        bm25_text.tokenizer_available = original_available
+        hybrid.vector_store._bm25_encoder = hybrid_encoder
+
     return {
         "probe": "degradation",
         "encoder_unavailable": {
@@ -293,6 +426,11 @@ def check_degradation(vector_only, hybrid, id_to_key, scope_a, workdir, env, emb
         "sparse_query_error": {
             "same_ids_as_vector_only": ids_sparse_error == baseline_ids,
             "results": len(results_sparse_error),
+        },
+        "jieba_unavailable": {
+            "same_ids_as_vector_only": ids_no_jieba == baseline_ids,
+            "keyword_search_returns_none": keyword_after is None,
+            "results": len(ids_no_jieba),
         },
     }
 
@@ -343,7 +481,7 @@ def check_graph_linkage(workdir, env, embedder, id_to_key, scope_a):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="纯向量与混合检索对比实测")
+    parser = argparse.ArgumentParser(description="纯向量、旧 BM25 与新 BM25 的检索对比实测")
     parser.add_argument("--env-file", default=str(_REPO_ROOT / "server" / ".env"))
     parser.add_argument("--workdir", default=None)
     args = parser.parse_args()
@@ -360,47 +498,118 @@ def main():
     )
     scope_a = {"user_id": corpus.TENANT_A}
     scope_b = {"user_id": corpus.TENANT_B}
-    emit({"probe": "setup", "workdir": workdir, "docs": len(corpus.CORPUS), "queries": len(corpus.QUERIES),
-          "top_k": TOP_K, "latency_repeats": LATENCY_REPEATS})
+    emit(
+        {
+            "probe": "setup",
+            "workdir": workdir,
+            "docs": len(corpus.CORPUS),
+            "docs_tenant_a": sum(1 for d in corpus.CORPUS if d.get("user_id", corpus.TENANT_A) == corpus.TENANT_A),
+            "queries": len(corpus.QUERIES),
+            "categories": sorted({q["category"] for q in corpus.QUERIES}),
+            "encoding_version": bm25_text.BM25_ENCODING_VERSION,
+            "top_k": TOP_K,
+            "latency_repeats": LATENCY_REPEATS,
+        }
+    )
 
     vector_only = build_memory(os.path.join(workdir, "vector_only"), env)
     id_to_key = seed(vector_only, embedder)
-    emit({"probe": "fixture", "collection": "vector_only",
-          "coverage": scan_coverage(vector_only.vector_store.client, "memories")})
+    emit(
+        {
+            "probe": "fixture",
+            "collection": "vector_only",
+            "coverage": scan_coverage(vector_only.vector_store.client, "memories"),
+        }
+    )
 
-    hybrid = build_memory(os.path.join(workdir, "hybrid"), env)
-    seed(hybrid, embedder)
+    hybrid_v1 = build_memory(os.path.join(workdir, "hybrid_v1"), env)
+    seed(hybrid_v1, embedder)
+    with encoding_profile(1, identity_prepare):
+        encoder = make_encoder()
+        hybrid_v1.vector_store._bm25_encoder = encoder
+        backfill_v1 = backfill_bm25(hybrid_v1.vector_store.client, "memories", encoder, batch_size=16)
+    emit(
+        {
+            "probe": "fixture",
+            "collection": "hybrid_v1",
+            "backfill": backfill_v1,
+            "coverage": scan_coverage(hybrid_v1.vector_store.client, "memories"),
+        }
+    )
+
+    hybrid_v2 = build_memory(os.path.join(workdir, "hybrid_v2"), env)
+    seed(hybrid_v2, embedder)
     encoder = make_encoder()
-    hybrid.vector_store._bm25_encoder = encoder
-    backfill_stats = backfill_bm25(hybrid.vector_store.client, "memories", encoder, batch_size=16)
-    emit({"probe": "fixture", "collection": "hybrid", "backfill": backfill_stats,
-          "coverage": scan_coverage(hybrid.vector_store.client, "memories")})
+    hybrid_v2.vector_store._bm25_encoder = encoder
+    backfill_v2 = backfill_bm25(hybrid_v2.vector_store.client, "memories", encoder, batch_size=16)
+    emit(
+        {
+            "probe": "fixture",
+            "collection": "hybrid_v2",
+            "backfill": backfill_v2,
+            "coverage": scan_coverage(hybrid_v2.vector_store.client, "memories"),
+        }
+    )
 
     vector_rows = evaluate(vector_only, id_to_key, corpus.QUERIES, filters=scope_a)
-    hybrid_rows = evaluate(hybrid, id_to_key, corpus.QUERIES, filters=scope_a)
+    with encoding_profile(1, identity_prepare):
+        v1_rows = evaluate(
+            hybrid_v1, id_to_key, corpus.QUERIES, filters=scope_a, with_keyword_channel=True
+        )
+    v2_rows = evaluate(hybrid_v2, id_to_key, corpus.QUERIES, filters=scope_a, with_keyword_channel=True)
+
     emit({"probe": "summary", "mode": "vector_only", **summarise(vector_rows)})
-    emit({"probe": "summary", "mode": "hybrid", **summarise(hybrid_rows)})
-    emit({
-        "probe": "per_query",
-        "rows": [
-            {
-                "key": v["key"], "category": v["category"], "target": v["target"],
-                "vector_rank": v["rank"], "hybrid_rank": h["rank"],
-                "vector_top1": v["top1"], "hybrid_top1": h["top1"],
-                "vector_latency_ms": v["latency_ms"], "hybrid_latency_ms": h["latency_ms"],
-                "hybrid_bm25_score_top": h["bm25_score_top"], "hybrid_max_possible": h["max_possible"],
-            }
-            for v, h in zip(vector_rows, hybrid_rows)
-        ],
-    })
+    emit({"probe": "summary", "mode": "bm25_v1", **summarise(v1_rows)})
+    emit({"probe": "summary", "mode": "bm25_v2", **summarise(v2_rows)})
+    emit(
+        {
+            "probe": "rank_changes",
+            "v2_vs_vector_only": rank_changes(vector_rows, v2_rows),
+            "v2_vs_v1": rank_changes(v1_rows, v2_rows),
+            "v1_vs_vector_only": rank_changes(vector_rows, v1_rows),
+        }
+    )
+    emit(
+        {
+            "probe": "per_query",
+            "rows": [
+                {
+                    "key": v["key"],
+                    "category": v["category"],
+                    "target": v["target"],
+                    "vector_rank": v["rank"],
+                    "v1_rank": o["rank"],
+                    "v2_rank": n["rank"],
+                    "vector_top1": v["top1"],
+                    "v1_top1": o["top1"],
+                    "v2_top1": n["top1"],
+                    "vector_latency_ms": v["latency_ms"],
+                    "v1_latency_ms": o["latency_ms"],
+                    "v2_latency_ms": n["latency_ms"],
+                    "v1_bm25_score_top": o["bm25_score_top"],
+                    "v2_bm25_score_top": n["bm25_score_top"],
+                    "v1_keyword_rank": o["keyword_rank"],
+                    "v2_keyword_rank": n["keyword_rank"],
+                    "v2_max_possible": n["max_possible"],
+                }
+                for v, o, n in zip(vector_rows, v1_rows, v2_rows)
+            ],
+        }
+    )
+    emit(
+        {
+            "probe": "store_micro_latency",
+            "query": "MEM0_DECAY_ENABLED 控制什么",
+            "vector_only": store_micro_latency(vector_only, "MEM0_DECAY_ENABLED 控制什么", scope_a),
+            "hybrid_v2": store_micro_latency(hybrid_v2, "MEM0_DECAY_ENABLED 控制什么", scope_a),
+        }
+    )
 
-    emit({"probe": "store_micro_latency", "query": "MEM0_DECAY_ENABLED 控制什么",
-          "vector_only": store_micro_latency(vector_only, "MEM0_DECAY_ENABLED 控制什么", scope_a),
-          "hybrid": store_micro_latency(hybrid, "MEM0_DECAY_ENABLED 控制什么", scope_a)})
-
-    emit(check_tenant_isolation(hybrid, id_to_key, scope_a, scope_b))
-    emit(check_time_filter(vector_only, hybrid, scope_a))
-    emit(check_degradation(vector_only, hybrid, id_to_key, scope_a, workdir, env, embedder))
+    emit(check_write_path(workdir, env, embedder, scope_a))
+    emit(check_version_isolation(hybrid_v1))
+    emit(check_tenant_isolation(hybrid_v2, id_to_key, scope_a, scope_b))
+    emit(check_time_filter(vector_only, hybrid_v2, scope_a))
+    emit(check_degradation(vector_only, hybrid_v2, id_to_key, scope_a, workdir, env, embedder))
     emit(check_graph_linkage(workdir, env, embedder, id_to_key, scope_a))
     emit({"probe": "done"})
 
