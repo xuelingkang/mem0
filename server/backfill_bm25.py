@@ -4,11 +4,17 @@
 写入路径（`Qdrant.insert` / `Qdrant.update`）为新点同时写稠密向量与 `bm25` 稀疏向量；
 本仓库的存量点建于该能力上线之前：集合已有 `bm25` 槽位，点上的稀疏向量为空，混合
 检索的关键词一路因此拿不到任何候选。本入口只补这一项——按 `payload.text_lemmatized`
-（缺省取 `payload.data`，与写入路径同序）重算 `bm25`，用 `update_vectors` 只写该命名
-向量：稠密向量、payload、点 ID 不动，不重新嵌入，也不触碰图谱。
+（缺省取 `payload.data`，与写入路径同序）经 `prepare_bm25_text` 切分后重算 `bm25`，
+把 `bm25_encoding` / `bm25_source_hash` 写进 payload：稠密向量、正文与既有 payload
+字段、点 ID 不动，不重新嵌入，也不触碰图谱。
 
-幂等与续跑：点上已有非空 `bm25` 即跳过，重复执行不产生写入；状态文件记录上一批完成
-后的 `next_page_offset` 与累计计数，进程中断后以同一 `--state-file` 重跑即从该游标继续。
+幂等与续跑：稀疏向量非空、编码版本等于当前版本且源文本摘要与当前文本一致的点即
+视为已补齐并跳过，重复执行不产生写入；编码版本落后或正文已变的点会被重算。
+状态文件记录上一批完成后的 `next_page_offset` 与累计计数，进程中断后以同一
+`--state-file` 重跑即从该游标继续。
+
+并发更新保护：写入前按点重读一次，扫描后正文被改写或已被写入路径补齐的点跳过
+（计入 `skipped_changed`），不会用旧正文的稀疏向量覆盖并发写入的结果。
 
 在 mem0 容器内执行（读容器 env 的 QDRANT_* / EMBEDDER_EMBEDDING_DIMS）：
 
@@ -28,6 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from qdrant_client import QdrantClient, models
 
+from mem0.utils import bm25_tokenization as bm25_text
 from mem0.vector_stores.qdrant import Qdrant
 
 logger = logging.getLogger("backfill_bm25")
@@ -36,12 +43,15 @@ BM25_VECTOR_NAME = "bm25"
 STATE_VERSION = 1
 # 与写入路径一致：优先用归一化后的检索文本，缺失才退回原文。
 TEXT_FIELDS = ("text_lemmatized", "data")
+# scroll / retrieve 要带回的 payload 字段：编码文本 + 编码版本与源文本摘要。
+PAYLOAD_FIELDS = (*TEXT_FIELDS, bm25_text.BM25_ENCODING_FIELD, bm25_text.BM25_SOURCE_HASH_FIELD)
 _EMPTY_STATS = {
     "scanned": 0,
     "encoded": 0,
     "skipped_existing": 0,
     "skipped_empty_text": 0,
     "skipped_no_tokens": 0,
+    "skipped_changed": 0,
     "encode_errors": 0,
     "batches": 0,
     "writes": 0,
@@ -73,6 +83,24 @@ def has_sparse_vector(vectors: Any) -> bool:
     return bool(indices)
 
 
+def point_is_current(payload: Optional[Dict[str, Any]], vectors: Any) -> bool:
+    """判断一个点的稀疏向量是否已按当前编码规则写好。
+
+    三项同时成立才算已补齐：`bm25` 非空、payload 的编码版本等于当前版本、
+    源文本摘要等于当前编码文本的 md5。版本落后（旧分词规则写出）或正文已变
+    （payload 改了而稀疏向量没重算）的点都返回 False，交回填重算。
+    """
+    payload = payload or {}
+    if payload.get(bm25_text.BM25_ENCODING_FIELD) != bm25_text.BM25_ENCODING_VERSION:
+        return False
+    text = text_for_bm25(payload)
+    if not text:
+        return False
+    if payload.get(bm25_text.BM25_SOURCE_HASH_FIELD) != bm25_text.source_hash(text):
+        return False
+    return has_sparse_vector(vectors)
+
+
 def _to_sparse_vector(encoded: Any) -> Optional[models.SparseVector]:
     """把编码器输出（fastembed 的 SparseEmbedding）转成请求体里的 SparseVector。"""
     if encoded is None:
@@ -96,7 +124,7 @@ def _encode_batch(encoder: Any, texts: List[str], stats: Dict[str, int]) -> List
     也不终止整轮回填。
     """
     try:
-        encoded = list(encoder.embed(texts))
+        encoded = list(encoder.embed([bm25_text.prepare_bm25_text(text) for text in texts]))
         if len(encoded) != len(texts):
             raise ValueError(f"batch returned {len(encoded)} vectors for {len(texts)} texts")
         vectors: List[Optional[models.SparseVector]] = []
@@ -111,7 +139,7 @@ def _encode_batch(encoder: Any, texts: List[str], stats: Dict[str, int]) -> List
     vectors = []
     for text in texts:
         try:
-            single = list(encoder.embed([text]))
+            single = list(encoder.embed([bm25_text.prepare_bm25_text(text)]))
             sparse = _to_sparse_vector(single[0]) if single else None
             if sparse is None:
                 stats["skipped_no_tokens"] += 1
@@ -127,17 +155,19 @@ def scan_coverage(client: QdrantClient, collection_name: str, batch_size: int = 
     """清点集合里 `bm25` 稀疏向量的覆盖情况。
 
     Returns:
-        `{"points", "with_bm25", "missing", "without_text"}`；`without_text` 是既没有
-        `text_lemmatized` 也没有 `data` 的点数——这些点回填不出稀疏向量，计入 `missing`。
+        `{"points", "with_bm25", "current", "stale", "missing", "without_text"}`：
+        `current` 是按当前编码规则写好的点数，`stale` 是稀疏向量非空但编码版本落后
+        或源文本摘要不符的点数，`missing` 是 `points - current`（回填要处理的点），
+        `without_text` 是既没有 `text_lemmatized` 也没有 `data` 的点数（计入 `missing`）。
     """
-    total = with_bm25 = without_text = 0
+    total = with_bm25 = current = without_text = 0
     offset = None
     while True:
         points, offset = client.scroll(
             collection_name=collection_name,
             limit=batch_size,
             offset=offset,
-            with_payload=list(TEXT_FIELDS),
+            with_payload=list(PAYLOAD_FIELDS),
             with_vectors=[BM25_VECTOR_NAME],
         )
         if not points:
@@ -146,6 +176,8 @@ def scan_coverage(client: QdrantClient, collection_name: str, batch_size: int = 
             total += 1
             if has_sparse_vector(point.vector):
                 with_bm25 += 1
+            if point_is_current(point.payload, point.vector):
+                current += 1
             elif not text_for_bm25(point.payload):
                 without_text += 1
         if offset is None:
@@ -153,7 +185,9 @@ def scan_coverage(client: QdrantClient, collection_name: str, batch_size: int = 
     return {
         "points": total,
         "with_bm25": with_bm25,
-        "missing": total - with_bm25,
+        "current": current,
+        "stale": with_bm25 - current,
+        "missing": total - current,
         "without_text": without_text,
     }
 
@@ -208,7 +242,8 @@ def backfill_bm25(
 
     Returns:
         统计字典，含 `scanned` / `encoded` / `skipped_existing` / `skipped_empty_text` /
-        `skipped_no_tokens` / `encode_errors` / `batches` / `writes` 与游标 `offset`。
+        `skipped_no_tokens` / `skipped_changed` / `encode_errors` / `batches` / `writes`
+        与游标 `offset`。
     """
     state = _load_state(state_path)
     stats = dict(_EMPTY_STATS)
@@ -225,7 +260,7 @@ def backfill_bm25(
             collection_name=collection_name,
             limit=limit,
             offset=offset,
-            with_payload=list(TEXT_FIELDS),
+            with_payload=list(PAYLOAD_FIELDS),
             with_vectors=[BM25_VECTOR_NAME],
         )
         if not points:
@@ -236,7 +271,7 @@ def backfill_bm25(
         encode_ids: List[Any] = []
         encode_texts: List[str] = []
         for point in points:
-            if has_sparse_vector(point.vector):
+            if point_is_current(point.payload, point.vector):
                 stats["skipped_existing"] += 1
                 continue
             text = text_for_bm25(point.payload)
@@ -248,15 +283,16 @@ def backfill_bm25(
 
         if encode_texts:
             vectors = _encode_batch(encoder, encode_texts, stats)
-            updates = []
-            for point_id, sparse in zip(encode_ids, vectors):
-                if sparse is None:
-                    continue
-                updates.append(models.PointVectors(id=point_id, vector={BM25_VECTOR_NAME: sparse}))
-            if updates and not dry_run:
-                client.update_vectors(collection_name=collection_name, points=updates)
-                stats["writes"] += 1
-            stats["encoded"] += len(updates)
+            if dry_run:
+                stats["encoded"] += sum(1 for sparse in vectors if sparse is not None)
+            else:
+                written, changed = _write_backfilled(
+                    client, collection_name, encode_ids, encode_texts, vectors
+                )
+                stats["skipped_changed"] += changed
+                if written:
+                    stats["writes"] += 1
+                stats["encoded"] += written
 
         stats["batches"] += 1
         offset = next_offset
@@ -264,13 +300,74 @@ def backfill_bm25(
             _save_state(state_path, {"version": STATE_VERSION, "offset": offset, "stats": stats})
         emit(
             f"scanned={stats['scanned']} encoded={stats['encoded']} "
-            f"existing={stats['skipped_existing']} no_tokens={stats['skipped_no_tokens']}"
+            f"existing={stats['skipped_existing']} no_tokens={stats['skipped_no_tokens']} "
+            f"changed={stats['skipped_changed']}"
         )
         if next_offset is None:
             break
 
     stats["offset"] = offset
     return stats
+
+
+def _write_backfilled(
+    client: QdrantClient,
+    collection_name: str,
+    ids: List[Any],
+    texts: List[str],
+    vectors: List[Optional[models.SparseVector]],
+) -> tuple[int, int]:
+    """写回一批稀疏向量与编码字段，写入前逐点重读以避开并发更新。
+
+    扫描之后正文被改写、点已被删或已被写入路径按当前规则补齐的条目整条跳过，
+    不用旧正文的稀疏向量覆盖并发写入的结果。写入在一个 `batch_update_points`
+    请求里同时更新 `bm25` 向量与编码字段。
+
+    Returns:
+        `(写入点数, 跳过的变化点数)`。
+    """
+    candidates = [(pid, text, sparse) for pid, text, sparse in zip(ids, texts, vectors) if sparse is not None]
+    if not candidates:
+        return 0, 0
+    records = client.retrieve(
+        collection_name=collection_name,
+        ids=[pid for pid, _, _ in candidates],
+        with_payload=list(PAYLOAD_FIELDS),
+        with_vectors=[BM25_VECTOR_NAME],
+    )
+    by_id = {str(record.id): record for record in records}
+    vector_updates: List[models.PointVectors] = []
+    operations: List[Any] = []
+    changed = 0
+    for point_id, text, sparse in candidates:
+        record = by_id.get(str(point_id))
+        if (
+            record is None
+            or point_is_current(record.payload, record.vector)
+            or text_for_bm25(record.payload) != text
+        ):
+            changed += 1
+            continue
+        vector_updates.append(models.PointVectors(id=point_id, vector={BM25_VECTOR_NAME: sparse}))
+        operations.append(
+            models.SetPayloadOperation(
+                set_payload=models.SetPayload(
+                    payload={
+                        bm25_text.BM25_ENCODING_FIELD: bm25_text.BM25_ENCODING_VERSION,
+                        bm25_text.BM25_SOURCE_HASH_FIELD: bm25_text.source_hash(text),
+                    },
+                    points=[point_id],
+                )
+            )
+        )
+    if not vector_updates:
+        return 0, changed
+    client.batch_update_points(
+        collection_name=collection_name,
+        update_operations=[models.UpdateVectorsOperation(update_vectors=models.UpdateVectors(points=vector_updates))]
+        + operations,
+    )
+    return len(vector_updates), changed
 
 
 def require_bm25_store(
@@ -339,7 +436,8 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     encoder = store._get_bm25_encoder()
     if encoder is None:
         print(
-            "error: BM25 encoder unavailable (fastembed installed and the Qdrant/bm25 model cached)",
+            "error: BM25 encoder unavailable (fastembed installed with the Qdrant/bm25 model cached, "
+            "and jieba installed for Chinese segmentation)",
             file=sys.stderr,
         )
         return 2
