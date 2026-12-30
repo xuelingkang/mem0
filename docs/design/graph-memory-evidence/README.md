@@ -8,6 +8,7 @@
 | 文件 | 作用 | 复跑方式 |
 | --- | --- | --- |
 | `llm_probe.py` | 探测本机 LLM 网关对 graphiti-core 三种结构化输出客户端的兼容性 | 需 `graphiti-core` 可用环境；读 `server/.env` 的 `LLM_API_KEY` / `LLM_BASE_URL` |
+| `gateway_structured_probe.py` | 网关原生结构化输出能力（2026-12-30，E19）：EdgeDuplicate schema 的 `json_schema` / `json_object` / `strict` / 省略必填 / 小 `max_tokens` 截断 / `json_object` 缺 `json` 字样共 7 个场景 | 需 `graphiti-core` 可用环境：`python gateway_structured_probe.py --env-file server/.env`；只读 `.env` 的 `LLM_API_KEY`，输出中密钥打码 |
 | `graphiti_e2e.py` | 端到端：FalkorDB 容器 + 本机 LLM 与 embedder，写 5 条中文事实、检索、导出图统计 | 需 FalkorDB 可达（脚本内置 `127.0.0.1:16379`，按环境调整） |
 | `joinkey_probe.py` | join key 与幂等：预建 `EpisodicNode(uuid=memory_id)` → `add_episode(uuid=同)` → 检索边 `episodes` 校验 → 重放表现 | 同上；脚本内 `driver.database` 必须与 `group_id` 相同 |
 | `falkor_scale.py` | 图库规模内存模型：直连 Redis 协议压 8150 实体 + 3545 边，读 `INFO memory` | 需 FalkorDB 可达；不调用 LLM |
@@ -23,6 +24,7 @@
 | 文件 | 对应证据 |
 | --- | --- |
 | `llm_probe.txt` | E7（结构化输出通道） |
+| `gateway_structured_probe.txt` | E19（网关原生 `json_schema` 可用性与约束力、`json_object` 形状无保证、长度受限空响应） |
 | `e2e_responses.txt` | E6（端到端时延、实体/边规模、检索时延） |
 | `joinkey_probe.txt` | E11（join key）、E12（幂等）、E13（图键机制） |
 | `falkor_scale.txt` | E4（目标规模内存模型） |

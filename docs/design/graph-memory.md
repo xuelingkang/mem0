@@ -407,8 +407,12 @@ GET  /backfill/status?group_id=
 | `json_schema`（默认） | 原生 `json_schema`（`response_model.model_json_schema()`，不设 `strict`） | 网关受约束解码；仍由本地校验层兜底 |
 | `json_object` | `{"type": "json_object"}` | schema 由客户端注入 prompt（上游行为）；形状完全依赖本地校验层 |
 
-网关 `https://<gateway-host>/v1`（模型 `deepseek-v4.1-flash-1214`）对两种形态均返回 200；`json_schema`
-形态下即使 prompt 要求返回不符 schema 的对象，输出仍被约束为 schema 形状。
+网关 `https://<gateway-host>/v1`（模型 `deepseek-v4.1-flash-1214`）的实测（E19，
+`gateway_structured_probe.py`）：两种形态均返回 200；`json_schema` 下即使 prompt 要求返回
+不符 schema 的对象（`{"hello": "world"}`）或要求省略必填字段，输出仍是 `EdgeDuplicate` 的
+完整形状；`json_object` 下模型自拟键名（`duplicate_indices` / `contradiction_indices`），形状不受
+schema 约束，且 prompt 不含 `json` 字样时网关回 400 `InvalidParameter`；`max_tokens` 过小时
+（16）网关回 200、`finish_reason=length`、`content=""`——长度受限不产生半截 JSON，而是空内容。
 
 `StructuredOutputClient`（`app.py`）在 `OpenAIGenericClient.generate_response` 之上：
 
@@ -439,7 +443,8 @@ GET  /backfill/status?group_id=
   - `failure_counts`：按 `retry_exhausted` / `circuit_open` / `queue_overflow` / `dispatch_error` 的累计计数；
   - `recent_failures`：最近 20 条失败明细（`uuid`、`group_id`、`reason`、`attempts`、`error`、`at`）。
   `graph_failed` / `graph_dropped` 总量计数不变。
-- 历史缺口：图桥 `GET /gaps?group_id=&scan_limit=&gap_limit=&cursor=`（只读：不建图键、不调 LLM）。
+- 历史缺口：图桥 `GET /gaps?group_id=&scan_limit=&gap_limit=&cursor=`（只读：不改写事实、不建图键、不调 LLM；
+  图键已存在且桥进程未缓存该实例时，实例装配会与 `/stats`、`/search` 同路径补写索引 DDL）。
   扫描口径与回填一致（`created_at` 降序 + keyset 游标），逐条与图内 episode 状态比对：
   `missing_episode`（图内无该 episode）/ `empty_episode`（episode 已落库但 `entity_edges` 为空）；
   正文为空的事实计入 `unreadable`、不进 `gaps`。计数关系 `checked == synced + missing + unreadable`；
@@ -590,20 +595,23 @@ final_B = (s_B + g_B)/M × d_B ≤ (s_B + W_g)/M × 1.0
 
 | 文件 | 层 | 改动 |
 | --- | --- | --- |
-| `server/graph-bridge/app.py`（新增） | 图桥 | FastAPI 薄壳：装配 graphiti-core 客户端（LLM 用 `OpenAIGenericClient` 的 `/chat/completions` 通道，embedder 用 OpenAI 兼容 embedder 客户端）、作用域→图键映射、driver 缓存、`/episodes`（含幂等前置）、`/search`、`/stats`、`/health`、`/graph/{group_id}` |
+| `server/graph-bridge/app.py`（新增） | 图桥 | FastAPI 薄壳：装配 graphiti-core 客户端（LLM 用 `OpenAIGenericClient` 的 `/chat/completions` 通道，embedder 用 OpenAI 兼容 embedder 客户端）、作用域→图键映射、driver 缓存、`/episodes`（含幂等前置）、`/search`、`/stats`、`/health`、`/graph/{group_id}`、`/backfill`（含 `uuids` 精确补偿）、`/backfill/status`、`/gaps`（缺口扫描） |
 | `server/graph-bridge/requirements.txt`、`Dockerfile`、`README.md`（新增） | 图桥 | 依赖固定 `graphiti-core[falkordb]==0.30.2`；镜像基于 `python:3.12-slim` |
 | `server/docker-compose.yaml` | 部署 | 新增 `falkordb`（`mem_limit: 384m`，仅内网）与 `graph-bridge`（`mem_limit: 512m`，仅内网，`depends_on` falkordb）；`mem0` 服务透传 `MEM0_GRAPH_*` 并 `depends_on` graph-bridge（软依赖） |
 | `server/.env.example` | 部署 | 新增图能力环境变量（默认 `MEM0_GRAPH_ENABLED=false`）。**实际做法**：`server/.env` 未新增变量——它未纳入版本控制（`.gitignore`），运行行为由 compose 的 `${MEM0_GRAPH_ENABLED:-false}` 等默认值兜底；`.env.example` 是模板与文档面 |
-| `server/routers/graph.py`（新增） | REST | `GET /graph/stats`：图派发计数与熔断状态的只读端点（`[AC-9]`/`[AC-25]` 的判定面，§8） |
-| `mem0/memory/graph_sync.py`（新增） | 同步 | 作用域→图键纯函数、有界队列、单 worker（线程 + 事件循环）、HTTP 客户端、重试与熔断、计数器、图分支状态值 |
+| `server/routers/graph.py`（新增） | REST | `GET /graph/stats`：图派发计数与熔断状态的只读端点，含 `failure_counts` / `recent_failures` 失败定位字段（`[AC-9]`/`[AC-25]` 的判定面，§8） |
+| `mem0/memory/graph_sync.py`（新增） | 同步 | 作用域→图键纯函数、有界队列、单 worker（线程 + 事件循环）、HTTP 客户端、重试与熔断、计数器、失败定位（`failure_counts` 按 `reason` 累计 + `recent_failures` 环形缓冲）、图分支状态值 |
 | `mem0/configs/base.py` | 配置 | `MemoryConfig` 新增 `graph` 配置段与其默认值 |
 | `mem0/utils/scoring.py` | 打分 | `score_and_rank` 接受 `graph_boosts`；`max_possible` 条件增长；`score_details` 输出版本分量 |
 | `mem0/memory/main.py` | 逻辑 | 写入路径两份实现的收尾派发；`_search_vector_store` 两份实现（sync/async）调用图检索并折算加分、传入打分器，并把 `graph_status` 发布到每条结果 |
 | `server/main.py` | REST | `DEFAULT_CONFIG` 增加 `graph` 段（读环境变量）；`score_details` 透传新键；挂载图观测路由 |
 | `tests/memory/test_graph_sync.py`（新增） | 测试 | 图键派生、队列容量与丢弃、重试与熔断、幂等前置判据、降级与状态值 |
 | `tests/memory/test_graph_search.py`（新增） | 测试 | 图加分折算、失效事实过滤、候选池外 id 忽略、关闭态一致，以及打分器的新增参数与分母条件增长的断言（§6.2）。**实际做法**：打分断言落在本文件，`tests/utils/test_scoring.py` 本阶段零改动——落点与既有的打分器用例（`tests/utils/test_scoring.py` 只覆盖通用打分）同层，但与本文原先的清单不一致 |
-| `tests/test_graph_router.py`（新增） | 测试 | 图计数器只读端点：读数透传、关闭态/未派发态零读数、读数不创建派发器 |
+| `tests/test_graph_router.py`（新增） | 测试 | 图计数器只读端点：读数透传、关闭态/未派发态零读数、读数不创建派发器、失败定位字段透传 |
+| `tests/test_graph_structured_output.py`（新增） | 测试 | 结构化输出校验层：正常/单层 `properties` 包裹/缺字段/错误类型/非对象/截断/空响应的正反例、重问次数上界、`/episodes` 对 `StructuredOutputError` 返回 500 |
+| `tests/test_graph_backfill.py`（新增） | 测试 | 回填与缺口补偿：缺口计数恒等式与分页、`uuids` 精确补偿、重复补偿零重复抽取、`GET /gaps` 只读边界 |
 | `docs/design/graph-memory-evidence/bridge_search_latency.{py,txt}`（新增） | 证据 | 图桥 `/search` 尾部分位实测的脚本与原始输出（§10 E17） |
+| `docs/design/graph-memory-evidence/gateway_structured_probe.{py,txt}`（新增） | 证据 | 网关原生结构化输出能力复测的脚本与原始输出（§10 E19） |
 
 接口契约保持：`/search`、`/memories`、`/memories/{id}`、`/memories/export` 的请求参数与既有响应字段全部保持；`explain` 只增键不改键。Qdrant 集合、payload schema、既有索引不变（join key 在图上，不需要新增 payload 字段）。
 
@@ -666,7 +674,8 @@ final_B = (s_B + g_B)/M × d_B ≤ (s_B + W_g)/M × 1.0
 | E15 | 镜像体积：本机展开 `falkordb/falkordb:latest` 570MB、`zepai/graphiti:0.30.2` 582MB、`neo4j:5.26-community` 660MB；Docker Hub arm64 拉取体积 FalkorDB 206.7MB、Graphiti 192.0MB | 3.2 磁盘预算 |
 | E16 | `graphiti_core` 版本：PyPI 最新 `graphiti-core` 0.30.2（requires_python `>=3.10,<4`），镜像内为同一版本；`Graphiti` 构造器接受 `graph_driver` / `llm_client` / `embedder` / `cross_encoder` | 依赖锁版本与客户端装配方式 |
 | E17 | 图桥 `/search` 尾部分位（核验整改卡实测，`bridge_search_latency.py`）：第 1 轮 n=60 → `p50 0.131 / p90 0.258 / p95 0.343 / p99 0.425 / max 0.472s`；第 2 轮（图键补入实体与关系边）n=100 → `p50 0.163 / p90 0.445 / p95 0.514 / p99 0.812 / max 0.842s`，其中超 0.4s 共 14/100（14.0%），超 0.6s 4/100，超 0.8s 2/100，无超 1.0s | `timeout_seconds` 默认值取 1.0 的依据：两轮 max 均在预算内，且对 p99/max 仍有 ~19% 裕度；0.4s 只覆盖到约 p85，属「正常请求会落进超时区」 |
-| E18 | 通道重测（上游 provider 路由变更后）：`OpenAIClient(responses.parse)` → 网关 422 `所有模型提供商均请求失败: ... 400 Bad Request from POST https://api.aimindsky.com/v1/responses，The request failed because it is missing messages parameter`（表现为 `/episodes` 500、`graph_synced` 恒为 0）；改 `OpenAIGenericClient(json_schema)` → 422 `This response_format type is unavailable now`；改 `OpenAIGenericClient(json_object)` → 通过（单条隔离事实 `/episodes` 200 `synced`，9.5s；端到端 `graph_synced` 7→8 且 `graph_failed` 无新增，图键 1 episode / 3 实体 / 2 边）。核验复测（t_5dd70a5e）：重建后桥侧对 `/responses` 的请求数为 0、`/chat/completions` 为 116，原始 `/responses` 通道的 500 已消除 | 图桥按 `OpenAIGenericClient(structured_output_mode="json_object")` 装配；E7 的通道结论作废（作废的是 E7 的选型结论，**不是**「`json_object` 兜底模式已无失败形态」）。本轮重建后的复测**证伪**了本条原先的「E7 记录的 `json_object` 长提示 `EdgeDuplicate` 校验失败在本轮端到端（含长抽取提示）未复现」这一条子结论：该形态**可复现**——重建后容器日志出现 `ERROR graphiti_core.llm_client.openai_generic_client: Error in generating LLM response: Extra data: line 1 column 847 (char 846)`（2026-09-18 02:27:13 UTC），与 E7 记录的 `Extra data: line 1 column 847` 同形；同批次另有必填字段缺失导致的 `/episodes` 500（直连 1/8，桥侧容器全程 2/43）。E7/E18 关于**通道选型**的判断（`/responses` 失效、`json_object` 可用）经复测成立，本次只修正被证伪的那一条子结论。成因、影响面与处置立场见 §5.6 |
+| E18 | 通道重测（上游 provider 路由变更后）：`OpenAIClient(responses.parse)` → 网关 422 `所有模型提供商均请求失败: ... 400 Bad Request from POST https://api.aimindsky.com/v1/responses，The request failed because it is missing messages parameter`（表现为 `/episodes` 500、`graph_synced` 恒为 0）；改 `OpenAIGenericClient(json_schema)` → 422 `This response_format type is unavailable now`；改 `OpenAIGenericClient(json_object)` → 通过（单条隔离事实 `/episodes` 200 `synced`，9.5s；端到端 `graph_synced` 7→8 且 `graph_failed` 无新增，图键 1 episode / 3 实体 / 2 边）。核验复测（t_5dd70a5e）：重建后桥侧对 `/responses` 的请求数为 0、`/chat/completions` 为 116，原始 `/responses` 通道的 500 已消除 | **该结论已被 E19 取代**（图桥现默认 `json_schema`，`json_object` 为回退）：本条记的 `json_schema` → 422 与采集时点绑定——数据采集于 2026-09-17/18、同一网关当时的上游 provider 路由刚发生变更（本条的 `/responses` 422 即由该变更引出）；E19 的 `json_schema` → 200 是 2026-12-30 对 `<gateway-host>` 当前路由的实测，两者不是同一时点的同一测量。本条仍成立的是通道选型方向（`/responses` 失效、改走 `/chat/completions`）与「`json_object` 下 `EdgeDuplicate` 校验失败可复现」；`json_schema` 的可用性与约束力以 E19 与 §5.6 为准。E7 的通道结论作废（作废的是 E7 的选型结论，**不是**「`json_object` 兜底模式已无失败形态」）。本轮重建后的复测**证伪**了本条原先的「E7 记录的 `json_object` 长提示 `EdgeDuplicate` 校验失败在本轮端到端（含长抽取提示）未复现」这一条子结论：该形态**可复现**——重建后容器日志出现 `ERROR graphiti_core.llm_client.openai_generic_client: Error in generating LLM response: Extra data: line 1 column 847 (char 846)`（2026-09-18 02:27:13 UTC），与 E7 记录的 `Extra data: line 1 column 847` 同形；同批次另有必填字段缺失导致的 `/episodes` 500（直连 1/8，桥侧容器全程 2/43）。E7/E18 关于**通道选型**的判断（`/responses` 失效、`json_object` 可用）经复测成立，本次只修正被证伪的那一条子结论。成因、影响面与处置立场见 §5.6 |
+| E19 | 网关结构化输出能力复测（`gateway_structured_probe.py`，2026-12-30，`<gateway-host>` / `deepseek-v4.1-flash-1214`，7 个场景，`max_tokens` 16–1024）：`json_schema`（EdgeDuplicate schema，不设 `strict`）→ 200 `{"duplicate_facts": [], "contradicted_facts": []}`；`json_schema` + prompt 要 `{"hello": "world"}` → 200、输出仍为 schema 形状；`json_schema` + prompt 要省略 `contradicted_facts` → 200、两键齐全（同条件加 `strict: true` 同）；`json_object` → 200、模型自拟键名 `duplicate_indices` / `contradiction_indices`；`json_object` + prompt 无 `json` 字样 → 400 `InvalidParameter`；`json_schema` + `max_tokens=16` → 200、`finish_reason=length`、`content=""` | 图桥默认 `json_schema`，`json_object` 只作网关拒绝 `json_schema` 时的回退；长度受限时输出为空 ⇒ 校验层把 `empty_response` / `malformed_json` 列为失败类别，不补空事实 |
 
 ---
 
