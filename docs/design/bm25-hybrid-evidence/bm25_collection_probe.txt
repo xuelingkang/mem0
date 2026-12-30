@@ -1,0 +1,2 @@
+{"probe": "collection", "collection": "memories_qwen3_4b", "points": 24846, "dense": {"size": 2048, "distance": "Cosine"}, "sparse_vectors": {"bm25": {"modifier": "idf"}}}
+{"probe": "coverage", "points": 24846, "with_bm25": 0, "missing": 24846, "without_text": 0}
