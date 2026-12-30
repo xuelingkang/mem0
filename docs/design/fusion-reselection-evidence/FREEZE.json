@@ -1,0 +1,39 @@
+{
+  "corpus_file": "fusion_reselection_corpus.py",
+  "corpus_sha256": "351b8f6a5e2e91bd9a560329d7bac84b1a57c856a8416c4ee58219ad33b3f408",
+  "corpus_bytes": 63800,
+  "frozen_at": "2026-12-30T07:17:30Z",
+  "docs": 160,
+  "queries": 176,
+  "topic_split": {
+    "greenhouse_climate": "tuning",
+    "ferry_ticket": "tuning",
+    "museum_exhibit": "tuning",
+    "library_catalog": "tuning",
+    "warehouse_robot": "holdout",
+    "clinic_appointment": "holdout",
+    "elevator_maintenance": "holdout",
+    "weather_station": "holdout"
+  },
+  "query_split": {
+    "tuning": 72,
+    "holdout": 104
+  },
+  "holdout_categories": {
+    "语义问法": 48,
+    "同义改写": 12,
+    "高词面低相关干扰": 12,
+    "部分中文词": 16,
+    "技术标识符": 8,
+    "中英混合": 8
+  },
+  "tuning_categories": {
+    "语义问法": 24,
+    "同义改写": 8,
+    "高词面低相关干扰": 8,
+    "部分中文词": 16,
+    "技术标识符": 8,
+    "中英混合": 8
+  },
+  "rule": "语料与查询按本文件的语料文件哈希冻结；探针在采集任何信号、跑任何策略之前重算并核对 corpus_sha256，参数网格与判据在探针脚本里先行写定。冻结之后不再增删改语料与查询。"
+}
