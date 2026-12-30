@@ -306,6 +306,7 @@ GET  /backfill/status?group_id=
 | `rate` | 0 | 入图速率上限，单位「条/分钟」；`0` = 不限速。实现为相邻两次入图的起始间隔 ≥ `60/rate` 秒 |
 | `cursor` | 无 | 续跑锚点：上一次响应的 `next_cursor`（`created_at` 原值）。缺省从最新一条起扫 |
 | `scan_limit` | 200 | 本次允许扫过的记录条数上限（含已同步与作用域不匹配的），防全已同步时无界扫描 |
+| `uuids` | 无 | 精确补偿列表：只扫并只入图列出的 memory id（Qdrant `has_id` 条件）；缺省扫全作用域 |
 
 响应（`processed` / `already_synced` / `failed` / `out_of_scope` / `scanned` / `exhausted` /
 `next_cursor` / `elapsed_seconds` / `paced_wait_seconds` / `facts_per_minute` /
@@ -394,18 +395,73 @@ GET  /backfill/status?group_id=
 * 因此本端点按「编排者驱动的小批次」使用：`limit` 取 20–50、`rate` 视主链路负载取 0–6，观察
   `paced_wait_seconds` / `facts_per_minute` 校准后续批次。
 
-## 5.6 已知限制：`json_object` 兜底模式下的 `EdgeDuplicate` 校验失败
+## 5.6 结构化输出通道、失败定位与缺口补偿
 
-图桥的 LLM 客户端走 `OpenAIGenericClient(structured_output_mode="json_object")`（选型依据见 §10 E7/E18）。该模式把 schema 注入 prompt 引导模型输出，**不由 API 侧强制校验**，因此仍有一类概率性的本地校验失败。它属通道兜底模式的固有形态，不由本阶段修（原始 `/responses` 通道的 500 已消除：重建后桥侧 `/responses` 请求数为 0、`/chat/completions` 为 116）。如实记录如下，供运维监控与后续决策：
+### 通道与校验
 
-| 项 | 内容 |
+图桥的 LLM 客户端走 `OpenAIGenericClient`（OpenAI 兼容 `/chat/completions`）。结构化输出模式由
+`LLM_STRUCTURED_OUTPUT_MODE` 决定：
+
+| 取值 | `response_format` | 输出形状的保证 |
+| --- | --- | --- |
+| `json_schema`（默认） | 原生 `json_schema`（`response_model.model_json_schema()`，不设 `strict`） | 网关受约束解码；仍由本地校验层兜底 |
+| `json_object` | `{"type": "json_object"}` | schema 由客户端注入 prompt（上游行为）；形状完全依赖本地校验层 |
+
+网关 `https://<gateway-host>/v1`（模型 `deepseek-v4.1-flash-1214`）对两种形态均返回 200；`json_schema`
+形态下即使 prompt 要求返回不符 schema 的对象，输出仍被约束为 schema 形状。
+
+`StructuredOutputClient`（`app.py`）在 `OpenAIGenericClient.generate_response` 之上：
+
+1. 每次尝试从调用方原始消息的副本起算（上游 `generate_response` 会就地改写 messages，追加 schema 与语言指令）；
+2. 返回对象先剥单层 `{"properties": {...}}` 包装（仅当外壳只有这一个键、内层是对象、响应模型自身没有 `properties` 字段）；
+3. 以 pydantic `model_validate(..., strict=True)` 严格校验：缺字段不补默认值，类型不符不做隐式转换；
+4. 不合格时带拒绝原因（`reason` + `detail`）重问一次（`STRUCTURED_OUTPUT_REPAIR_ATTEMPTS = 1`），仍不合格抛 `StructuredOutputError`；
+5. 上游对 `JSONDecodeError` / `EmptyResponseError` / `RateLimitError` / 5xx 的退避重试（4 次尝试）与 `_strip_code_fences` 原样复用；耗尽后以 `StructuredOutputError` 抛出。
+
+失败类别（`StructuredOutputError.reason`）：
+
+| reason | 触发 | 行为 |
+| --- | --- | --- |
+| `not_object` | 解析结果不是 JSON 对象（含包装内层非对象） | 拒绝 → 重问 → 抛错 |
+| `missing_fields` | 缺少必填字段 | 同上；`detail` 列出缺失字段路径 |
+| `wrong_type` | 字段类型不符（如 `["0"]`、`[true]`、非列表） | 同上；不做隐式转换 |
+| `malformed_json` | 输出被截断或带尾随多余内容 | 上游重试 4 次后抛错（不重问） |
+| `empty_response` | 输出为空 | 同上 |
+
+异常向上传播：`/episodes` 转 500（mem0 侧 worker 按失败重试/熔断），回填记 `failed` 并在 `errors` 留样本。
+本服务不把不合格输出替换成空事实（例如用 `[]` 填充缺失的 `duplicate_facts` / `contradicted_facts`）。
+桥侧日志留下 `Structured output rejected for <model> attempt <n>/<m>: reason=...` 与上游的
+`Error in generating LLM response` 行。
+
+### 失败定位
+
+- SDK 侧 `GraphSync.stats()`（`GET /graph/stats` 暴露）：
+  - `failure_counts`：按 `retry_exhausted` / `circuit_open` / `queue_overflow` / `dispatch_error` 的累计计数；
+  - `recent_failures`：最近 20 条失败明细（`uuid`、`group_id`、`reason`、`attempts`、`error`、`at`）。
+  `graph_failed` / `graph_dropped` 总量计数不变。
+- 历史缺口：图桥 `GET /gaps?group_id=&scan_limit=&gap_limit=&cursor=`（只读：不建图键、不调 LLM）。
+  扫描口径与回填一致（`created_at` 降序 + keyset 游标），逐条与图内 episode 状态比对：
+  `missing_episode`（图内无该 episode）/ `empty_episode`（episode 已落库但 `entity_edges` 为空）；
+  正文为空的事实计入 `unreadable`、不进 `gaps`。计数关系 `checked == synced + missing + unreadable`；
+  `gaps` 是最多 `gap_limit` 条的样本（`gaps_truncated` 标记截断）；`exhausted` / `next_cursor` 可续扫。
+
+### 补偿
+
+`POST /backfill` 的 `uuids` 参数接受缺口列表：只扫并只入图列出的 memory id（Qdrant `has_id` 条件），
+仍走同一 `_sync_one` 与 `already_synced` 前置判定——重复执行只命中 `already_synced`，不重复抽取实体与关系。
+不传 `uuids` 时按作用域全量扫描，语义不变。
+
+### 成本边界
+
+| 动作 | LLM 调用 |
 | --- | --- |
-| 现象 | `/episodes` 偶发 500。实测频率：直连 8 次中 1 次、桥侧容器全程 43 次中 2 次 |
-| 根因位置 | `graphiti_core/utils/maintenance/edge_operations.py:732` 的 `EdgeDuplicate(**llm_response)` 本地 pydantic 校验失败（`duplicate_facts` / `contradicted_facts` 必填字段缺失）。调用链：`/app/app.py:293 → graphiti_core/graphiti.py:1288 → :1202 → :689 → edge_operations.py:490 → :732` |
-| 成因 | `json_object` 模式下 schema 被注入 prompt 而 API 侧不强制校验（`graphiti_core/llm_client/openai_generic_client.py:194`），模型在同 `group_id` 内重复事实触发 `resolve_extracted_edge`、提示词变长时偶发产出非预期 JSON（字段缺失，或 `Extra data: line 1 column 847` 一类截断），校验落到本地兜底 |
-| 影响面 | 直连调用方可见 500；经 mem0 派发路径的样本被 worker `max_retries=3` 重试吸收，故 `graph_failed` 计数器不增、失败在计数面不可见。该形态**不是**本阶段通道修复引入的：修复前镜像同路径同样出现（当时被 `/responses` 通道的内部重试吸收） |
-| 处置立场 | 接受为已知限制。换上游 provider（需其支持 `json_schema`）不由本仓控制，且本机网关当前对 `json_schema` 形态回 422 拒绝（§10 E18） |
-| 可观测痕迹 | 被重试吸收的失败在桥侧日志仍留有 `ERROR graphiti_core.llm_client.openai_generic_client: Error in generating LLM response` 行，运维可按此监控发生频率（计数器面看不到，日志面看得到） |
+| 缺口扫描 `GET /gaps` | 0（Qdrant scroll/count 与 FalkorDB 一次查询） |
+| 已同步事实（`already_synced`） | 0 |
+| 新入图一条事实 | 实测 ≈ 3.3 次 `/chat/completions` + 6.7 次 embeddings（§5.5） |
+| 结构化输出被拒绝 | 最多 1 次额外 `/chat/completions`（`STRUCTURED_OUTPUT_REPAIR_ATTEMPTS = 1`） |
+| JSON 解析失败 / 空响应 | 上游退避重试 4 次尝试（随机指数等待 5–120s，`graphiti-core` 固定） |
+
+精确补偿的总成本 = 缺口条数 × 单条入图成本 + 被拒绝的结构化调用 × 1 次重问。
 
 ---
 
@@ -557,7 +613,8 @@ final_B = (s_B + g_B)/M × d_B ≤ (s_B + W_g)/M × 1.0
 
 | 观测项 | 方式 | 期望 |
 | --- | --- | --- |
-| 派发与丢弃 | `GET /graph/stats`（mem0 侧的只读端点，5 项计数 + 熔断状态 + 队列长度） | 常态 `dispatched ≈ synced`；图不可用时 `dropped` 上升，`synced` 停增 |
+| 派发与丢弃 | `GET /graph/stats`（mem0 侧的只读端点，5 项计数 + 熔断状态 + 队列长度 + `failure_counts` + `recent_failures`） | 常态 `dispatched ≈ synced`；图不可用时 `dropped` 上升，`synced` 停增；失败可按 `reason` 与 `uuid` / `group_id` 定位 |
+| 历史缺口与补偿 | 图桥 `GET /gaps?group_id=` 与 `POST /backfill`（`uuids` 精确补偿） | `checked == synced + missing + unreadable`；补偿后重扫 `missing = 0`，重复补偿只命中 `already_synced`、不重复抽取 |
 | 图分支状态 | `POST /search` 每条结果的 `graph_status` | 取 `ok` / `skipped` / `timeout` / `error` / `disabled`；`timeout` 与 `error` 的比例是「图没答上来」的量化面 |
 | 熔断状态 | `GET /graph/stats` 的 `circuit_open` / `consecutive_failures` + 日志（进入/退出冷却） | 图不可用 60s 内进入冷却，恢复后自动放行 |
 | 图规模 | 图桥 `GET /stats?group_id=` | `episodes` 单调上升并与新增事实数同阶；`entity_nodes` / `entity_edges` 随之增长 |
