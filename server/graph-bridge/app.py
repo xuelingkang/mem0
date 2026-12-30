@@ -12,6 +12,7 @@
 | `GET /graphs`、`DELETE /graph/{group_id}` | 图键清单与按作用域整体清理 |
 | `POST /backfill` | 存量回填：按 Qdrant 游标顺序取事实、限速入图、可中断续跑 |
 | `GET /backfill/status` | 回填进度读数（进程内快照，只读） |
+| `GET /gaps` | 按作用域识别漏同步的历史事实（只读：不建图键、不调 LLM） |
 
 三条实现约定（均来自本机实测，方案 §5.3–5.4）：
 
@@ -32,12 +33,14 @@ mem0 侧 `GET /memories` 同一读面口径）扫过某个图键作用域内的�
 LLM 通道；进度由响应字段与 `GET /backfill/status` 双向暴露。
 
 本服务不修改 graphiti-core 一行源码：LLM 客户端走 OpenAI 兼容的 `/chat/completions` 通道
-（`OpenAIGenericClient`，见 `_build_llm_client`），embedder 用 OpenAI 兼容客户端并显式指定维度。
+（`OpenAIGenericClient`，见 `_build_llm_client`），结构化输出由 `StructuredOutputClient`
+严格校验并做有界重问；embedder 用 OpenAI 兼容客户端并显式指定维度。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -47,8 +50,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field, ValidationError
 
 logger = logging.getLogger("graph-bridge")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
@@ -61,6 +64,14 @@ FALKORDB_PORT = int(os.environ.get("FALKORDB_PORT", "6379"))
 LLM_API_KEY = os.environ.get("LLM_API_KEY", "")
 LLM_BASE_URL = os.environ.get("LLM_BASE_URL") or None
 LLM_MODEL = os.environ.get("LLM_MODEL", "gpt-5-mini")
+
+# 结构化输出通道：`json_schema` 由网关做受约束解码；网关拒绝该 response_format 时以
+# `LLM_STRUCTURED_OUTPUT_MODE=json_object` 回退（schema 注入 prompt，本地校验兜底）。
+# 取值不在 `STRUCTURED_OUTPUT_MODES` 里时按 `json_schema` 处理。
+LLM_STRUCTURED_OUTPUT_MODE = os.environ.get("LLM_STRUCTURED_OUTPUT_MODE", "json_schema")
+STRUCTURED_OUTPUT_MODES = ("json_schema", "json_object")
+# 结构化输出不合格时带拒绝原因重问的次数上限：每次重问是一次额外 LLM 调用。
+STRUCTURED_OUTPUT_REPAIR_ATTEMPTS = 1
 
 EMBEDDER_API_KEY = os.environ.get("EMBEDDER_API_KEY", LLM_API_KEY)
 EMBEDDER_BASE_URL = os.environ.get("EMBEDDER_BASE_URL") or None
@@ -104,6 +115,10 @@ BACKFILL_MAX_LIMIT = 500
 BACKFILL_MAX_SCAN_LIMIT = 5000
 # 响应/进度里保留的失败摘要条数（长跑任务里失败可能很多，只留最近若干条便于定位）。
 BACKFILL_ERROR_SAMPLES = 5
+
+# 缺口扫描（`GET /gaps`）的默认上界：扫描是纯读（Qdrant + FalkorDB），不消耗 LLM。
+GAPS_DEFAULT_SCAN_LIMIT = 500
+GAPS_DEFAULT_ITEM_LIMIT = 200
 
 
 # --------------------------------------------------------------------------- schemas
@@ -179,6 +194,15 @@ class BackfillRequest(BaseModel):
         le=BACKFILL_MAX_SCAN_LIMIT,
         description="本次调用允许扫过的 Qdrant 记录条数上限（含已同步与作用域不匹配的），防止全已同步时无界扫描。",
     )
+    uuids: Optional[List[str]] = Field(
+        default=None,
+        min_length=1,
+        max_length=BACKFILL_MAX_LIMIT,
+        description=(
+            "精确补偿列表（缺口补偿用）：只扫并只入图列出的 memory id；缺省扫全作用域。"
+            "仍走同一 `already_synced` 幂等判定，重复执行不会重复抽取。"
+        ),
+    )
 
 
 class BackfillResponse(BaseModel):
@@ -202,35 +226,228 @@ class BackfillResponse(BaseModel):
     errors: List[str] = Field(default_factory=list, description="最近的失败摘要（最多若干条）。")
 
 
+class GapItem(BaseModel):
+    """作用域内一条未入图的事实。"""
+
+    uuid: str = Field(..., description="memory id（即入图后的 episode uuid）。")
+    created_at: Optional[str] = Field(default=None, description="事实时间（与回填的游标同一字段）。")
+    reason: str = Field(
+        ...,
+        description="`missing_episode`（图内无该 episode）或 `empty_episode`（episode 已落库但无关系边，抽取未完成）。",
+    )
+
+
+class GapsResponse(BaseModel):
+    """一次缺口扫描的读数（只读；计数关系：`checked == synced + missing + unreadable`）。"""
+
+    group_id: str
+    scanned: int = Field(default=0, description="本次从 Qdrant 扫过的记录条数（含 out_of_scope）。")
+    out_of_scope: int = Field(default=0, description="扫到但图键不属于本次 `group_id` 的记录条数。")
+    checked: int = Field(default=0, description="属于本作用域且可比对的记录条数。")
+    synced: int = Field(default=0, description="图内已同步（episode 存在且 entity_edges 非空）的条数。")
+    missing: int = Field(default=0, description="图内未同步（无 episode 或空 episode）的条数。")
+    unreadable: int = Field(default=0, description="作用域内事实正文为空的条数：不可入图，不计入 missing。")
+    gaps: List[GapItem] = Field(default_factory=list, description="未同步事实的样本（最多 `gap_limit` 条）。")
+    gaps_truncated: bool = Field(default=False, description="`true` 表示 `missing` 大于 `gaps` 的长度。")
+    exhausted: bool = Field(default=False, description="`true` 表示该作用域的存量已扫到底。")
+    next_cursor: Optional[str] = Field(default=None, description="续跑锚点（记录 `created_at` 原值）；传回 `cursor` 继续扫。")
+    scope_total: int = Field(default=0, description="该作用域存量事实数（Qdrant 精确计数，与回填同口径）。")
+    graph_episodes: int = Field(default=0, description="图内 episode 总数；图键不存在时为 0。")
+    graph_synced_episodes: int = Field(default=0, description="图内 entity_edges 非空的 episode 数。")
+
+
 # --------------------------------------------------------------------------- clients
+
+
+class StructuredOutputError(RuntimeError):
+    """结构化输出无法还原为声明的响应模型。
+
+    异常向上抛出：`/episodes` 转 500、回填记 `failed` 并继续，绝不替换成空事实。
+    `reason` 是机器可读的失败类别，用于日志与运维定位：
+
+    * `not_object`：解析结果不是 JSON 对象；
+    * `missing_fields`：缺少必填字段（`detail` 列出缺失字段路径）；
+    * `wrong_type`：字段类型不符（`detail` 列出字段路径与校验错误类别）；
+    * `malformed_json`：模型输出的 JSON 无法解析（截断、尾随多余内容等）；
+    * `empty_response`：模型返回空内容（上游已做退避重试）。
+    """
+
+    def __init__(self, reason: str, model_name: str, detail: str) -> None:
+        self.reason = reason
+        self.model_name = model_name
+        self.detail = detail[:500]
+        super().__init__(f"{reason}: {model_name}: {self.detail}")
+
+
+def _unwrap_structured_payload(payload: Any, response_model: type[BaseModel]) -> Any:
+    """剥掉模型误加的单层 `{"properties": {...}}` 包装。
+
+    只在「对象恰有 `properties` 一个键、内层是对象、响应模型自身没有 `properties`
+    字段」时剥离；其余形态原样交给严格校验（带其它键的外壳不会被猜着修）。
+    """
+    if not isinstance(payload, dict) or len(payload) != 1 or "properties" not in payload:
+        return payload
+    if "properties" in getattr(response_model, "model_fields", {}):
+        return payload
+    return payload["properties"]
+
+
+def normalize_structured_payload(payload: Any, response_model: type[BaseModel]) -> Dict[str, Any]:
+    """把一次结构化输出还原为响应模型严格接受的 JSON 对象。
+
+    先剥单层 `properties` 包装，再以 pydantic 严格模式校验：缺字段不补默认值、类型不符
+    不做隐式转换，两者都抛 `StructuredOutputError`。校验通过后按模型字段名回写，
+    使下游 `Model(**payload)` 拿到的形状与模型声明一致。
+    """
+    model_name = getattr(response_model, "__name__", str(response_model))
+    candidate = _unwrap_structured_payload(payload, response_model)
+    if not isinstance(candidate, dict):
+        raise StructuredOutputError("not_object", model_name, f"got {type(candidate).__name__}")
+    try:
+        parsed = response_model.model_validate(candidate, strict=True)
+    except ValidationError as exc:
+        errors = exc.errors()
+        missing = sorted(
+            {".".join(str(part) for part in error["loc"]) for error in errors if error.get("type") == "missing"}
+        )
+        if missing:
+            raise StructuredOutputError("missing_fields", model_name, f"missing {missing}") from exc
+        detail = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['type']}" for error in errors[:5]
+        )
+        raise StructuredOutputError("wrong_type", model_name, detail) from exc
+    return parsed.model_dump(mode="json")
+
+
+def _repair_instruction(model_name: str, failure: Optional[StructuredOutputError]) -> str:
+    """重问时追加的纠正说明：只说明拒绝原因与输出约束，不给出任何字段的默认值。"""
+    reason = failure.reason if failure is not None else "invalid"
+    detail = failure.detail if failure is not None else ""
+    return (
+        f"Your previous reply was rejected ({reason}: {detail}). Reply with one JSON object that "
+        f"matches the {model_name} schema exactly: include every required field with the declared "
+        "JSON type, and add no commentary or extra text."
+    )
+
+
+def _build_structured_llm_client(
+    config: Any,
+    *,
+    structured_output_mode: str = "json_schema",
+    repair_attempts: int = STRUCTURED_OUTPUT_REPAIR_ATTEMPTS,
+    async_client: Any = None,
+):
+    """装配带结构化输出校验的 graphiti LLM 客户端（`_build_llm_client` 的实现）。
+
+    graphiti 延迟导入：本模块在不含 graphiti-core 的环境（如 SDK 单元测试）里也要可导入。
+
+    `StructuredOutputClient` 复用上游 `OpenAIGenericClient` 的传输、`response_format` 与对
+    `JSONDecodeError` 的退避重试，只在其上补两件事：严格校验返回对象；不合格时带着拒绝
+    原因重问（次数受 `repair_attempts` 约束），仍不合格则抛 `StructuredOutputError`。
+    """
+    from graphiti_core.llm_client.config import ModelSize
+    from graphiti_core.llm_client.errors import EmptyResponseError
+    from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
+    from graphiti_core.prompts.models import Message
+
+    class StructuredOutputClient(OpenAIGenericClient):
+        """在 `OpenAIGenericClient` 之上补齐结构化输出的严格校验与有界重问。"""
+
+        def __init__(self, *, repair_attempts: int = 1, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.repair_attempts = max(0, int(repair_attempts))
+
+        async def generate_response(
+            self,
+            messages,
+            response_model=None,
+            max_tokens=None,
+            model_size=None,
+            group_id=None,
+            prompt_name=None,
+            *,
+            attribute_extraction: bool = False,
+        ):
+            if response_model is None:
+                return await super().generate_response(
+                    messages,
+                    max_tokens=max_tokens,
+                    model_size=model_size or ModelSize.medium,
+                    group_id=group_id,
+                    prompt_name=prompt_name,
+                    attribute_extraction=attribute_extraction,
+                )
+            model_name = getattr(response_model, "__name__", str(response_model))
+            last_error: Optional[StructuredOutputError] = None
+            for attempt in range(self.repair_attempts + 1):
+                # 上游 `generate_response` 就地改写 messages（追加 schema 与语言指令），
+                # 每次尝试都从调用方给的原始消息副本起算。
+                attempt_messages = [message.model_copy(deep=True) for message in messages]
+                if attempt:
+                    attempt_messages.append(Message(role="user", content=_repair_instruction(model_name, last_error)))
+                try:
+                    payload = await super().generate_response(
+                        attempt_messages,
+                        response_model=response_model,
+                        max_tokens=max_tokens,
+                        model_size=model_size or ModelSize.medium,
+                        group_id=group_id,
+                        prompt_name=prompt_name,
+                        attribute_extraction=attribute_extraction,
+                    )
+                except json.JSONDecodeError as exc:
+                    # 截断/尾随多余内容：上游已对 JSONDecodeError 退避重试过，这里直接抛错，
+                    # 只把失败换成可判定的显式异常。
+                    raise StructuredOutputError("malformed_json", model_name, str(exc)) from exc
+                except EmptyResponseError as exc:
+                    # 模型返回空内容：上游同样已退避重试过，耗尽即抛。
+                    raise StructuredOutputError("empty_response", model_name, str(exc)) from exc
+                try:
+                    return normalize_structured_payload(payload, response_model)
+                except StructuredOutputError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Structured output rejected for %s attempt %d/%d: reason=%s detail=%s",
+                        model_name,
+                        attempt + 1,
+                        self.repair_attempts + 1,
+                        exc.reason,
+                        exc.detail,
+                    )
+            assert last_error is not None
+            raise last_error
+
+    return StructuredOutputClient(
+        config=config,
+        client=async_client,
+        structured_output_mode=structured_output_mode,
+        repair_attempts=repair_attempts,
+    )
 
 
 def _build_llm_client():
     """装配 LLM 客户端（OpenAI 兼容的 `/chat/completions` 结构化输出通道）。
 
-    选型依据：`OpenAIClient` 在 `_create_structured_completion()` 里硬走 OpenAI 专有的
-    `responses.parse()`，本机网关 https://esp.xkw.cn/ai/v1 会把 `/responses` 转发给上游
-    provider，而该 provider 只实现 `/chat/completions`，回 400 `missing messages`
-    （表现为 `/episodes` 500、`graph_failed` 持续增长而 `graph_synced` 恒为 0）。
-    `OpenAIGenericClient` 面向任意 OpenAI 兼容端点，走 `chat.completions.create()`，
-    与网关实测互通。曾一度成立的「`/responses` 是本机唯一可用形态」结论随上游 provider
-    路由变化而失效，故不再沿用。
-
-    `structured_output_mode` 显式设为 `json_object`：本机网关对 `json_schema` 形态的
-    `response_format` 回 422 `This response_format type is unavailable now`
-    （`OpenAIGenericClient` 默认即 `json_schema`，故必须显式覆盖），而 `json_object`
-    实测通过。该模式下 schema 由客户端注入 prompt 引导，不由 API 强制校验。
+    通道走 `OpenAIGenericClient`：本机网关只实现 `/chat/completions`，`OpenAIClient`
+    的 `responses.parse()` 不可用。`structured_output_mode` 取
+    `LLM_STRUCTURED_OUTPUT_MODE`（默认 `json_schema`：网关以受约束解码强制输出形状）；
+    网关拒绝 `json_schema` 时使用 `json_object`——该模式下 schema 由客户端注入 prompt，
+    输出形状由 `StructuredOutputClient` 的严格校验与有界重问保证。
     """
     from graphiti_core.llm_client.config import LLMConfig
-    from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 
+    mode = (
+        LLM_STRUCTURED_OUTPUT_MODE
+        if LLM_STRUCTURED_OUTPUT_MODE in STRUCTURED_OUTPUT_MODES
+        else "json_schema"
+    )
     config = LLMConfig(
         api_key=LLM_API_KEY,
         base_url=LLM_BASE_URL,
         model=LLM_MODEL,
         small_model=LLM_MODEL,
     )
-    return OpenAIGenericClient(config=config, structured_output_mode="json_object")
+    return _build_structured_llm_client(config, structured_output_mode=mode)
 
 
 def _build_embedder():
@@ -431,14 +648,15 @@ def _scope_suffix(group_id: str) -> str:
     return group_id[len(GROUP_ID_PREFIX) + 1 :]
 
 
-def _candidate_filter(group_id: str, cursor: Optional[str]) -> Dict[str, Any]:
-    """构造回填扫描的 Qdrant 过滤器（候选集，非最终判定），形态即 REST 请求体里的 `filter`。
+def _candidate_filter(group_id: str, cursor: Optional[str], uuids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """构造回填/缺口扫描的 Qdrant 过滤器（候选集，非最终判定），形态即 REST 请求体里的 `filter`。
 
     * 作用域：三个键任一等于图键后缀——这是**上界**（`should` 取 OR 时高优先级键的
       判定只能事后做，见 `_derive_group_id`）；
     * 排除 `memory_kind == "observation"`（与增量派发口径一致，见模块常量注释）；
     * 游标：`created_at < cursor`（keyset，严格小于），使批次之间不重叠——与 mem0 侧
-      `vector_store.list()` 的游标语义一致。
+      `vector_store.list()` 的游标语义一致；
+    * 精确补偿：`uuids` 非空时追加 `has_id` 条件，只取列出的 memory id。
 
     嵌套 `should` 放进 `must` 是有意的：顶层 `must` + `should` 的语义在各版本间有过
     歧义，嵌套写法在实测中稳定表达「`must` 全真且 `should` 至少一真」（本机 Qdrant
@@ -450,6 +668,8 @@ def _candidate_filter(group_id: str, cursor: Optional[str]) -> Dict[str, Any]:
     ]
     if cursor:
         must.append({"key": "created_at", "range": {"lt": cursor}})
+    if uuids:
+        must.append({"has_id": list(uuids)})
     return {
         "must": must,
         "must_not": [{"key": "memory_kind", "match": {"value": MEMORY_KIND_OBSERVATION}}],
@@ -476,7 +696,13 @@ class QdrantFactSource:
         self.collection = collection
         self._client = httpx.AsyncClient(base_url=f"http://{host}:{port}", timeout=timeout_seconds)
 
-    async def scroll(self, group_id: str, cursor: Optional[str], limit: int) -> List[Dict[str, Any]]:
+    async def scroll(
+        self,
+        group_id: str,
+        cursor: Optional[str],
+        limit: int,
+        uuids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """取一页事实（每项含 `id` 与 `payload`），按 `created_at` 降序、严格小于游标。"""
         response = await self._client.post(
             f"/collections/{self.collection}/points/scroll",
@@ -485,7 +711,7 @@ class QdrantFactSource:
                 "with_payload": True,
                 "with_vector": False,
                 "order_by": {"key": "created_at", "direction": "desc"},
-                "filter": _candidate_filter(group_id, cursor),
+                "filter": _candidate_filter(group_id, cursor, uuids),
             },
         )
         response.raise_for_status()
@@ -645,7 +871,7 @@ async def _run_backfill(request: BackfillRequest, run: BackfillRun) -> BackfillR
 
         while run.processed < request.limit and run.scanned < request.scan_limit:
             page_limit = min(BACKFILL_SCAN_PAGE, request.scan_limit - run.scanned)
-            points = await source.scroll(request.group_id, cursor, page_limit)
+            points = await source.scroll(request.group_id, cursor, page_limit, uuids=request.uuids)
             if not points:
                 run.exhausted = True
                 break
@@ -720,6 +946,117 @@ async def _run_backfill(request: BackfillRequest, run: BackfillRun) -> BackfillR
     run.finish("completed")
     # 响应字段与 `/backfill/status` 的同名字段同源（`_progress_fields`），口径与精度只在一处定。
     return BackfillResponse(group_id=request.group_id, **_progress_fields(run))
+
+
+# --------------------------------------------------------------------------- gap scan
+
+
+async def _graph_episode_state(group_id: str) -> Optional[Dict[str, int]]:
+    """读某图键内 episode 的同步状态（`uuid -> entity_edges 数`）；图键不存在时返回 `None`。
+
+    图键不存在时不调用 `registry.get()`——那条路径会让 FalkorDB 惰性建出同名空图键，
+    缺口扫描因此保持只读。存在时走 `registry.get()` 复用缓存的 Graphiti 实例。
+    """
+    from falkordb.asyncio import FalkorDB
+
+    client = FalkorDB(host=FALKORDB_HOST, port=FALKORDB_PORT)
+    try:
+        known_keys = await client.list_graphs()
+    finally:
+        await client.aclose()
+    if group_id not in known_keys:
+        return None
+    graphiti = await registry.get(group_id)
+    records, _header, _summary = await graphiti.driver.execute_query(
+        "MATCH (n:Episodic) RETURN n.uuid AS uuid, coalesce(size(n.entity_edges), 0) AS edges"
+    )
+    state: Dict[str, int] = {}
+    for record in records or []:
+        values = list(record.values())
+        if len(values) < 2 or values[0] is None:
+            continue
+        state[str(values[0])] = int(values[1] or 0)
+    return state
+
+
+@app.get("/gaps", response_model=GapsResponse, summary="Facts in a scope missing from the graph")
+async def graph_gaps(
+    group_id: str,
+    scan_limit: int = Query(GAPS_DEFAULT_SCAN_LIMIT, ge=1, le=BACKFILL_MAX_SCAN_LIMIT),
+    gap_limit: int = Query(GAPS_DEFAULT_ITEM_LIMIT, ge=1, le=BACKFILL_MAX_LIMIT),
+    cursor: Optional[str] = None,
+) -> GapsResponse:
+    """按作用域识别漏同步的历史事实（只读：不建图键、不调 LLM）。
+
+    扫面与回填同一读面口径（`created_at` 降序 + keyset 游标），逐条与图内 episode 状态
+    比对：图内无该 episode 记 `missing_episode`，episode 已落库但 `entity_edges` 为空记
+    `empty_episode`（抽取中途失败/被中断）。作用域内正文为空的事实不可入图，计入
+    `unreadable`，不进 `gaps`。
+
+    识别出的缺口原样交给 `POST /backfill` 的 `uuids` 精确补偿（幂等判定与增量路径同源）。
+    """
+    _scope_suffix(group_id)
+    state = await _graph_episode_state(group_id)
+    source = _build_fact_source()
+    scanned = out_of_scope = checked = synced = missing = unreadable = 0
+    gaps: List[GapItem] = []
+    exhausted = False
+    next_cursor = cursor
+    try:
+        scope_total = await source.count(group_id)
+        while scanned < scan_limit:
+            page_limit = min(BACKFILL_SCAN_PAGE, scan_limit - scanned)
+            points = await source.scroll(group_id, next_cursor, page_limit)
+            if not points:
+                exhausted = True
+                break
+            for point in points:
+                scanned += 1
+                payload = point.get("payload") or {}
+                created_at = payload.get("created_at")
+                if isinstance(created_at, str) and created_at:
+                    next_cursor = created_at
+                if _derive_group_id(payload) != group_id:
+                    out_of_scope += 1
+                    continue
+                checked += 1
+                text = payload.get("data")
+                if not isinstance(text, str) or not text.strip():
+                    unreadable += 1
+                    continue
+                uuid = str(point.get("id"))
+                edges = (state or {}).get(uuid, 0)
+                if edges > 0:
+                    synced += 1
+                    continue
+                missing += 1
+                if len(gaps) < gap_limit:
+                    gaps.append(
+                        GapItem(
+                            uuid=uuid,
+                            created_at=created_at if isinstance(created_at, str) else None,
+                            reason="empty_episode" if state is not None and uuid in state else "missing_episode",
+                        )
+                    )
+    finally:
+        await source.aclose()
+
+    return GapsResponse(
+        group_id=group_id,
+        scanned=scanned,
+        out_of_scope=out_of_scope,
+        checked=checked,
+        synced=synced,
+        missing=missing,
+        unreadable=unreadable,
+        gaps=gaps,
+        gaps_truncated=missing > len(gaps),
+        exhausted=exhausted,
+        next_cursor=next_cursor,
+        scope_total=scope_total,
+        graph_episodes=len(state) if state is not None else 0,
+        graph_synced_episodes=sum(1 for edges in (state or {}).values() if edges > 0),
+    )
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -807,6 +1144,9 @@ async def backfill(request: BackfillRequest) -> BackfillResponse:
       进程重启、客户端放弃、批次结束都只留下「已入图的部分」这一可续的状态。响应里的
       `next_cursor` 是本次扫到的最深处，传回 `cursor` 可接着往下扫；不传则从头重扫
       （安全但更慢，因为要重新走过已入图的部分）。
+    * **精确补偿**：`uuids` 给出时要补偿的 memory id 列表（通常来自 `GET /gaps`），只扫
+      列出的记录、仍走同一 `already_synced` 幂等判定，重复执行不重复抽取；缺口之外的
+      事实不消耗 LLM 调用。
 
     `limit` 只计**新入图**条数，已同步的跳过不计数——因此「连续调用直到 `processed == 0`
     且 `exhausted == true`」即可推进到全量完成。长跑调用请把客户端超时设到

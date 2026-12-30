@@ -14,8 +14,9 @@
 | GET | `/health` | 存活 + `backend=falkordb` + 图库连通性 |
 | GET | `/graphs` | 图键清单 |
 | DELETE | `/graph/{group_id}` | 整体删除一个图键（隔离验证数据的清理面） |
-| POST | `/backfill` | 存量回填：按 Qdrant 游标顺序取事实、限速入图、可中断续跑（见下节） |
+| POST | `/backfill` | 存量回填：按 Qdrant 游标顺序取事实、限速入图、可中断续跑（`uuids` 参数可只补偿列出的 memory id） |
 | GET | `/backfill/status?group_id=` | 回填进度读数（进程内快照，只读） |
+| GET | `/gaps?group_id=` | 按作用域识别漏同步的历史事实（只读：不建图键、不调 LLM） |
 
 join key 是构造性的：`episode uuid == memory id`，图侧不另存映射表。
 
@@ -43,6 +44,7 @@ curl -s 'http://graph-bridge:8000/backfill/status?group_id=mem0_<scope>'
 | `rate` | 0 | 入图速率上限「条/分钟」；`0` = 不限速 |
 | `cursor` | 无 | 续跑锚点（`created_at` 原值）；缺省从最新一条起扫 |
 | `scan_limit` | 200 | 本次允许扫过的记录条数上限（防全已同步时无界扫描） |
+| `uuids` | 无 | 精确补偿列表（缺口补偿用）：只扫并只入图列出的 memory id；仍走同一 `already_synced` 幂等判定 |
 
 四条语义：**游标顺序取事实**（`created_at` 降序 + `created_at < cursor`，与 mem0 侧
 `vector_store.list()` 同一口径）；**限速**（相邻两次入图起始间隔 ≥ `60/rate` 秒，读数见响应的
@@ -56,6 +58,25 @@ curl -s 'http://graph-bridge:8000/backfill/status?group_id=mem0_<scope>'
 `memory_kind == "observation"` 的 Dream 观察条目不入图（与增量派发口径一致）。单条入图耗时由
 LLM 抽取主导（实测中位 20.5s），故全量 4105 条 ≈ 20+ 小时串行 LLM 占用。
 
+## 结构化输出与失败补偿
+
+LLM 结构化输出模式由 `LLM_STRUCTURED_OUTPUT_MODE` 选择：`json_schema`（默认，网关受约束解码）或
+`json_object`（网关拒绝 `json_schema` 时的回退，schema 由客户端注入 prompt）。两种模式下返回对象都经
+严格校验（pydantic `strict=True`：缺字段不补默认值、类型不符不做隐式转换），仅剥掉单层
+`{"properties": {...}}` 包装；不合格时带拒绝原因重问一次，仍不合格抛 `StructuredOutputError`
+（`/episodes` 转 500，回填记 `failed`）。
+
+```bash
+# 缺口识别（只读：不建图键、不调 LLM）：列出作用域内未入图/空 episode 的事实
+curl -s 'http://graph-bridge:8000/gaps?group_id=mem0_<scope>&scan_limit=500&gap_limit=200'
+# 精确补偿：把缺口 uuid 传给 /backfill，只入图列出的记录（重复执行只命中 already_synced）
+curl -s -X POST http://graph-bridge:8000/backfill -H 'content-type: application/json' \
+  -d '{"group_id":"mem0_<scope>","limit":20,"uuids":["<memory-id>","<memory-id>"]}'
+```
+
+成本边界：缺口扫描 0 次 LLM；已同步事实 0 次 LLM；每条新入图 ≈ 3.3 次 `/chat/completions` + 6.7 次
+embeddings；被拒绝的结构化输出最多 1 次重问；JSON 解析失败/空响应走上游 4 次尝试的退避重试。
+
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
@@ -64,6 +85,7 @@ LLM 抽取主导（实测中位 20.5s），故全量 4105 条 ≈ 20+ 小时串�
 | `QDRANT_HOST` / `QDRANT_PORT` | `qdrant` / `6333` | 事实主存地址（回填读取用；与 mem0 侧 `QDRANT_*` 同源） |
 | `QDRANT_COLLECTION_NAME` | `memories` | 事实主存集合名（本部署为 `memories_qwen3_4b`，使用宿主机 Ollama 的 `qwen3-embedding:4b`，2048 维） |
 | `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 空 / 空 / `gpt-5-mini` | 抽取管道使用的 LLM（走 OpenAI 兼容的 `/chat/completions` 结构化输出通道） |
+| `LLM_STRUCTURED_OUTPUT_MODE` | `json_schema` | 结构化输出模式：`json_schema`（网关受约束解码）或 `json_object`（回退，schema 注入 prompt） |
 | `EMBEDDER_API_KEY` / `EMBEDDER_BASE_URL` / `EMBEDDER_MODEL` / `EMBEDDER_DIMS` | 回落 `LLM_*` / `text-embedding-3-small` / `1024` | 事实向量化用的 embedder |
 | `SEMAPHORE_LIMIT` | `1` | 并发上限，默认串行入图 |
 | `LOG_LEVEL` | `INFO` | 日志级别 |

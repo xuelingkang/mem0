@@ -71,11 +71,16 @@ class _FakeFactSource:
     def __init__(self, records):
         self.records = sorted(records, key=lambda row: row["payload"]["created_at"], reverse=True)
         self.cursors = []
+        self.uuid_filters = []
         self.closed = False
 
-    async def scroll(self, group_id, cursor, limit):
+    async def scroll(self, group_id, cursor, limit, uuids=None):
         self.cursors.append(cursor)
+        self.uuid_filters.append(uuids)
         rows = [row for row in self.records if cursor is None or row["payload"]["created_at"] < cursor]
+        if uuids is not None:
+            wanted = set(uuids)
+            rows = [row for row in rows if row["id"] in wanted]
         return [dict(row) for row in rows[:limit]]
 
     async def count(self, group_id):
@@ -86,13 +91,20 @@ class _FakeFactSource:
 
 
 class _FakeGraphiti:
-    """只提供 `_count` 需要的 `driver.execute_query`（图内 episode 读数）。"""
+    """只提供 `_count` / `_graph_episode_state` 需要的 `driver.execute_query` 替身。
 
-    def __init__(self, episodes=0):
+    `episode_edges` 是 `uuid -> entity_edges 数` 的图内 episode 状态：`episodes` 读数与
+    缺口扫描的比对都从这里取。
+    """
+
+    def __init__(self, episodes=0, episode_edges=None):
         self.episodes = episodes
+        self.episode_edges = dict(episode_edges or {})
         self.driver = type("_Driver", (), {"execute_query": self._execute})()
 
     async def _execute(self, cypher):
+        if "n.uuid" in cypher:
+            return [{"uuid": uuid, "edges": edges} for uuid, edges in self.episode_edges.items()], None, None
         return [{"count": self.episodes}], None, None
 
 
@@ -115,9 +127,9 @@ def harness(monkeypatch):
     """
     state = {"synced": set(), "calls": [], "source": None, "graphiti": None}
 
-    def _install(records, episodes=0):
+    def _install(records, episodes=0, episode_edges=None):
         state["source"] = _FakeFactSource(records)
-        state["graphiti"] = _FakeGraphiti(episodes=episodes)
+        state["graphiti"] = _FakeGraphiti(episodes=episodes, episode_edges=episode_edges)
         monkeypatch.setattr(app, "_build_fact_source", lambda: state["source"])
 
         async def _get(group_id):
@@ -136,9 +148,11 @@ def harness(monkeypatch):
             if uuid in state["synced"]:
                 return "already_synced", 0, 0
             state["synced"].add(uuid)
-            # 真实入图让图内 episode 数 +1：调用结束时的 `graph_episodes` 读数因此**含**本次
-            # 新入图的部分（这正是 `remaining` 不能再减一次 `processed` 的原因）。
+            # 真实入图让图内 episode 数 +1（且该 episode 有边）：调用结束时的
+            # `graph_episodes` 读数因此**含**本次新入图的部分（这正是 `remaining`
+            # 不能再减一次 `processed` 的原因）。
             state["graphiti"].episodes += 1
+            state["graphiti"].episode_edges[uuid] = 1
             return "synced", 2, 1
 
         monkeypatch.setattr(app, "_sync_one", _sync_one)
@@ -252,7 +266,24 @@ class TestQdrantFactSource:
         # 过滤器的两个约束都在线上：作用域 OR + 排除观察条目。
         assert seen["body"]["filter"]["must"][0]["should"][0]["match"]["value"] == SCOPE
         assert seen["body"]["filter"]["must_not"][0]["key"] == "memory_kind"
+        assert len(seen["body"]["filter"]["must"]) == 2  # 作用域 + 游标，无 has_id
+        assert all("has_id" not in condition for condition in seen["body"]["filter"]["must"])
         assert points == [{"id": "p1", "payload": {"created_at": "t1"}}]
+
+    def test_scroll_with_uuids_adds_a_has_id_condition(self):
+        """精确补偿：`uuids` 以 `has_id` 条件落到 Qdrant 请求体里。"""
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(200, json={"result": {"points": []}})
+
+        source = self._source(handler)
+        asyncio.run(source.scroll(GROUP_ID, None, 10, uuids=["f2", "f4"]))
+
+        conditions = seen["body"]["filter"]["must"]
+        assert {"has_id": ["f2", "f4"]} in conditions
+        assert _cursor_of(seen["body"]["filter"]) is None
 
     def test_count_uses_exact_and_the_scope_filter(self):
         seen = {}
@@ -661,6 +692,219 @@ class TestHttpSurface:
         assert {"group_id", "limit", "rate", "cursor", "scan_limit"} <= set(fields)
         response_fields = schema["components"]["schemas"]["BackfillResponse"]["properties"]
         assert {"processed", "already_synced", "failed", "remaining", "exhausted", "next_cursor"} <= set(response_fields)
+
+
+# --------------------------------------------------------------------------- 缺口识别与精确补偿
+
+
+class TestTargetedCompensation:
+    """[AC-2] 缺口按 memory id 精确补偿：只扫/只入图列出的记录，重复执行不重复抽取。"""
+
+    def _facts(self):
+        return [
+            _record(f"f{index}", f"2026-09-18T05:{20 - index:02d}:00.00000{index}+00:00") for index in range(1, 7)
+        ]
+
+    def test_uuids_scope_the_batch_to_the_listed_ids(self, harness):
+        response, source = _run(harness, self._facts(), limit=5, uuids=["f2", "f4"])
+        assert source.uuid_filters and all(flt == ["f2", "f4"] for flt in source.uuid_filters)
+        assert harness["calls"] == ["f2", "f4"]
+        assert (response.scanned, response.processed, response.exhausted) == (2, 2, True)
+
+    def test_repeated_compensation_does_not_re_extract(self, harness):
+        records = self._facts()
+        first, _source = _run(harness, records, limit=5, uuids=["f2", "f4"])
+        assert first.processed == 2
+        app._backfill_runs.clear()
+
+        second, _source = _run(harness, None, limit=5, uuids=["f2", "f4"])
+        assert (second.processed, second.already_synced) == (0, 2)
+        # 重复执行走幂等前置判定：没有新的入图调用，图内 episode 数也不增长。
+        assert harness["calls"] == ["f2", "f4"]
+        assert harness["graphiti"].episodes == 2
+
+    def test_uuids_must_be_a_bounded_non_empty_list(self, harness):
+        harness["install"](self._facts())
+        client = TestClient(app.app)
+        assert client.post("/backfill", json={"group_id": GROUP_ID, "limit": 1, "uuids": []}).status_code == 422
+        too_many = [f"id{index}" for index in range(app.BACKFILL_MAX_LIMIT + 1)]
+        assert client.post("/backfill", json={"group_id": GROUP_ID, "limit": 1, "uuids": too_many}).status_code == 422
+        schema = client.get("/openapi.json").json()
+        assert "uuids" in schema["components"]["schemas"]["BackfillRequest"]["properties"]
+
+
+class TestGapScan:
+    """[AC-2] 历史缺口按作用域识别：只读扫描 + 逐条计数，缺口样本可直接喂给 `POST /backfill`。"""
+
+    def _install(self, monkeypatch, records=None, episode_edges=None, key_exists=True):
+        source = _FakeFactSource(records or [])
+        monkeypatch.setattr(app, "_build_fact_source", lambda: source)
+
+        async def _state(group_id):
+            return dict(episode_edges or {}) if key_exists else None
+
+        monkeypatch.setattr(app, "_graph_episode_state", _state)
+        return source
+
+    def _get(self, client, **params):
+        response = client.get("/gaps", params={"group_id": GROUP_ID, **params})
+        assert response.status_code == 200
+        return response.json()
+
+    def test_reports_missing_and_empty_episodes_with_consistent_counts(self, monkeypatch):
+        records = [
+            _record("f1", "2026-09-18T05:10:00.000001+00:00"),
+            _record("f2", "2026-09-18T05:09:00.000002+00:00"),
+            _record("f3", "2026-09-18T05:08:00.000003+00:00"),
+            _record("other1", "2026-09-18T05:07:00.000004+00:00", user_id="other"),
+            _record("empty1", "2026-09-18T05:06:00.000005+00:00", data="   "),
+        ]
+        self._install(monkeypatch, records, episode_edges={"f1": 2, "f3": 0})
+        body = self._get(TestClient(app.app))
+
+        assert (body["scanned"], body["out_of_scope"], body["checked"]) == (5, 1, 4)
+        assert (body["synced"], body["missing"], body["unreadable"]) == (1, 2, 1)
+        assert body["checked"] == body["synced"] + body["missing"] + body["unreadable"]
+        assert [(item["uuid"], item["reason"]) for item in body["gaps"]] == [
+            ("f2", "missing_episode"),
+            ("f3", "empty_episode"),
+        ]
+        assert body["gaps_truncated"] is False
+        assert (body["graph_episodes"], body["graph_synced_episodes"]) == (2, 1)
+        assert body["exhausted"] is True
+        assert body["next_cursor"] == records[4]["payload"]["created_at"]
+
+    def test_absent_graph_key_reports_every_readable_fact_as_missing(self, monkeypatch):
+        records = [
+            _record("f1", "2026-09-18T05:10:00.000001+00:00"),
+            _record("f2", "2026-09-18T05:09:00.000002+00:00"),
+        ]
+        self._install(monkeypatch, records, episode_edges=None, key_exists=False)
+        body = self._get(TestClient(app.app))
+
+        assert (body["graph_episodes"], body["graph_synced_episodes"], body["synced"]) == (0, 0, 0)
+        assert body["missing"] == 2
+        assert {item["reason"] for item in body["gaps"]} == {"missing_episode"}
+
+    def test_gap_sample_is_capped_and_flagged(self, monkeypatch):
+        records = [_record(f"f{index}", f"2026-09-18T05:1{index}:00.00000{index}+00:00") for index in range(1, 4)]
+        self._install(monkeypatch, records, episode_edges={})
+        body = self._get(TestClient(app.app), gap_limit=2)
+
+        assert body["missing"] == 3
+        assert len(body["gaps"]) == 2
+        assert body["gaps_truncated"] is True
+
+    def test_cursor_and_scan_limit_bound_the_scan(self, monkeypatch):
+        records = [
+            _record(f"f{index}", f"2026-09-18T05:{20 - index:02d}:00.00000{index}+00:00") for index in range(1, 5)
+        ]
+        self._install(monkeypatch, records, episode_edges={})
+        client = TestClient(app.app)
+
+        first = self._get(client, scan_limit=2)
+        assert (first["scanned"], first["missing"], first["exhausted"]) == (2, 2, False)
+        second = self._get(client, scan_limit=3, cursor=first["next_cursor"])
+        assert (second["scanned"], second["missing"], second["exhausted"]) == (2, 2, True)
+        assert {item["uuid"] for item in first["gaps"]} | {item["uuid"] for item in second["gaps"]} == {
+            "f1",
+            "f2",
+            "f3",
+            "f4",
+        }
+
+    def test_rejects_a_group_id_that_is_not_sdk_derived(self, monkeypatch):
+        self._install(monkeypatch)
+        response = TestClient(app.app).get("/gaps", params={"group_id": "xue"})
+        assert response.status_code == 400
+        assert "mem0_" in response.json()["detail"]
+
+
+class TestGraphEpisodeState:
+    """缺口扫描的图内状态读数：图键不存在时不触碰 `registry.get`（不建空图键）。"""
+
+    def test_a_missing_graph_key_returns_none_without_creating_it(self, monkeypatch):
+        falkordb_asyncio = pytest.importorskip("falkordb.asyncio")
+
+        class _FakeFalkor:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def list_graphs(self):
+                return ["mem0_other"]
+
+            async def aclose(self):
+                pass
+
+        monkeypatch.setattr(falkordb_asyncio, "FalkorDB", _FakeFalkor)
+
+        async def _boom(group_id):
+            raise AssertionError("registry.get must not be called for an absent graph key")
+
+        monkeypatch.setattr(app.registry, "get", _boom)
+        assert asyncio.run(app._graph_episode_state(GROUP_ID)) is None
+
+    def test_reads_episode_edge_counts_from_the_graph(self, monkeypatch):
+        falkordb_asyncio = pytest.importorskip("falkordb.asyncio")
+
+        class _FakeFalkor:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def list_graphs(self):
+                return [GROUP_ID]
+
+            async def aclose(self):
+                pass
+
+        monkeypatch.setattr(falkordb_asyncio, "FalkorDB", _FakeFalkor)
+        graphiti = _FakeGraphiti(episode_edges={"f1": 3, "f2": 0})
+
+        async def _get(group_id):
+            return graphiti
+
+        monkeypatch.setattr(app.registry, "get", _get)
+        assert asyncio.run(app._graph_episode_state(GROUP_ID)) == {"f1": 3, "f2": 0}
+
+
+class TestGapCompensationFlow:
+    """[AC-2] 缺口识别 → 精确补偿 → 重复执行无重复抽取 的闭环。"""
+
+    def test_identify_then_compensate_then_idempotent(self, harness, monkeypatch):
+        records = [
+            _record("f1", "2026-09-18T05:10:00.000001+00:00"),
+            _record("f2", "2026-09-18T05:09:00.000002+00:00"),
+            _record("f3", "2026-09-18T05:08:00.000003+00:00"),
+        ]
+        harness["synced"].add("f1")
+        harness["install"](records, episodes=1, episode_edges={"f1": 2})
+
+        async def _state(group_id):
+            return dict(harness["graphiti"].episode_edges)
+
+        monkeypatch.setattr(app, "_graph_episode_state", _state)
+        client = TestClient(app.app)
+
+        gaps = client.get("/gaps", params={"group_id": GROUP_ID}).json()
+        assert [item["uuid"] for item in gaps["gaps"]] == ["f2", "f3"]
+
+        first = client.post(
+            "/backfill",
+            json={"group_id": GROUP_ID, "limit": 5, "uuids": [item["uuid"] for item in gaps["gaps"]]},
+        ).json()
+        assert (first["processed"], first["already_synced"], first["failed"]) == (2, 0, 0)
+        assert harness["calls"] == ["f2", "f3"]
+
+        again = client.post(
+            "/backfill",
+            json={"group_id": GROUP_ID, "limit": 5, "uuids": [item["uuid"] for item in gaps["gaps"]]},
+        ).json()
+        assert (again["processed"], again["already_synced"], again["failed"]) == (0, 2, 0)
+        assert harness["calls"] == ["f2", "f3"]
+        assert harness["graphiti"].episodes == 3
+
+        after = client.get("/gaps", params={"group_id": GROUP_ID}).json()
+        assert after["missing"] == 0 and after["synced"] == 3
 
 
 def test_episodes_and_backfill_share_one_ingest_implementation():
