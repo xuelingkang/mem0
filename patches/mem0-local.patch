@@ -2776,10 +2776,10 @@ index 00000000..9dc284d1
 +```
 diff --git a/docs/design/graph-memory-evidence/README.md b/docs/design/graph-memory-evidence/README.md
 new file mode 100644
-index 00000000..d33a8d14
+index 00000000..17aa1733
 --- /dev/null
 +++ b/docs/design/graph-memory-evidence/README.md
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,37 @@
 +# graph-memory 实测证据
 +
 +本目录是 `docs/design/graph-memory.md` 第 10 节「实测证据」的原始材料，采集于 2026-09-17，
@@ -2790,6 +2790,7 @@ index 00000000..d33a8d14
 +| 文件 | 作用 | 复跑方式 |
 +| --- | --- | --- |
 +| `llm_probe.py` | 探测本机 LLM 网关对 graphiti-core 三种结构化输出客户端的兼容性 | 需 `graphiti-core` 可用环境；读 `server/.env` 的 `LLM_API_KEY` / `LLM_BASE_URL` |
++| `gateway_structured_probe.py` | 网关原生结构化输出能力（2026-12-30，E19）：EdgeDuplicate schema 的 `json_schema` / `json_object` / `strict` / 省略必填 / 小 `max_tokens` 截断 / `json_object` 缺 `json` 字样共 7 个场景 | 需 `graphiti-core` 可用环境：`python gateway_structured_probe.py --env-file server/.env`；只读 `.env` 的 `LLM_API_KEY`，输出中密钥打码 |
 +| `graphiti_e2e.py` | 端到端：FalkorDB 容器 + 本机 LLM 与 embedder，写 5 条中文事实、检索、导出图统计 | 需 FalkorDB 可达（脚本内置 `127.0.0.1:16379`，按环境调整） |
 +| `joinkey_probe.py` | join key 与幂等：预建 `EpisodicNode(uuid=memory_id)` → `add_episode(uuid=同)` → 检索边 `episodes` 校验 → 重放表现 | 同上；脚本内 `driver.database` 必须与 `group_id` 相同 |
 +| `falkor_scale.py` | 图库规模内存模型：直连 Redis 协议压 8150 实体 + 3545 边，读 `INFO memory` | 需 FalkorDB 可达；不调用 LLM |
@@ -2805,6 +2806,7 @@ index 00000000..d33a8d14
 +| 文件 | 对应证据 |
 +| --- | --- |
 +| `llm_probe.txt` | E7（结构化输出通道） |
++| `gateway_structured_probe.txt` | E19（网关原生 `json_schema` 可用性与约束力、`json_object` 形状无保证、长度受限空响应） |
 +| `e2e_responses.txt` | E6（端到端时延、实体/边规模、检索时延） |
 +| `joinkey_probe.txt` | E11（join key）、E12（幂等）、E13（图键机制） |
 +| `falkor_scale.txt` | E4（目标规模内存模型） |
@@ -3740,6 +3742,144 @@ index 00000000..460c3b6a
 +
 +=== after (with graph resident) ===
 +{'used_memory': '11039368', 'used_memory_human': '10.53M', 'used_memory_rss': '39284736', 'used_memory_rss_human': '37.46M', 'used_memory_peak': '16773912', 'used_memory_peak_human': '16.00M', 'used_memory_peak_time': '1789629591', 'used_memory_peak_perc': '65.81%', 'used_memory_overhead': '2689184', 'used_memory_startup': '2618128', 'used_memory_dataset': '8350184', 'used_memory_dataset_perc': '99.16%', 'allocator_allocated': '12734472'}
+diff --git a/docs/design/graph-memory-evidence/gateway_structured_probe.py b/docs/design/graph-memory-evidence/gateway_structured_probe.py
+new file mode 100644
+index 00000000..fe244143
+--- /dev/null
++++ b/docs/design/graph-memory-evidence/gateway_structured_probe.py
+@@ -0,0 +1,118 @@
++#!/usr/bin/env python3
++"""网关原生结构化输出能力探测（不落盘、不打印密钥）。
++
++读 LLM_API_KEY / LLM_BASE_URL / MEM0_DEFAULT_LLM_MODEL（来自 --env-file 或进程环境），
++对 OpenAI 兼容 /chat/completions 连发 7 次小样本请求（max_tokens 16–1024），逐条打印
++HTTP 状态、finish_reason、原始 content 与耗时，用于核对 response_format 的可用性与约束力。
++
++用法：
++    python probe_gateway.py --env-file /path/to/server/.env
++"""
++
++import argparse
++import json
++import os
++import time
++import urllib.error
++import urllib.request
++
++from graphiti_core.prompts.dedupe_edges import EdgeDuplicate
++
++# 与 graph-bridge app.py 一致：EdgeDuplicate 的 pydantic schema，不设 strict。
++SCHEMA = EdgeDuplicate.model_json_schema()
++STRICT_SCHEMA = dict(SCHEMA, additionalProperties=False)
++EDGE_PROMPT = "现有事实与新事实逐条比对后，返回重复事实与矛盾事实的下标列表。"
++
++
++def load_env(path):
++    values = {}
++    with open(path, encoding="utf-8") as fh:
++        for line in fh:
++            line = line.strip()
++            if not line or line.startswith("#") or "=" not in line:
++                continue
++            key, _, value = line.partition("=")
++            values[key.strip()] = value.strip()
++    return values
++
++
++def schema_format(schema, strict):
++    json_schema = {"name": "EdgeDuplicate", "schema": schema}
++    if strict:
++        json_schema["strict"] = True
++    return {"type": "json_schema", "json_schema": json_schema}
++
++
++def probe(name, base_url, api_key, model, response_format, prompt, max_tokens):
++    payload = {
++        "model": model,
++        "messages": [{"role": "user", "content": prompt}],
++        "max_tokens": max_tokens,
++    }
++    if response_format is not None:
++        payload["response_format"] = response_format
++    request = urllib.request.Request(
++        base_url.rstrip("/") + "/chat/completions",
++        data=json.dumps(payload).encode("utf-8"),
++        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
++        method="POST",
++    )
++    started = time.monotonic()
++    try:
++        with urllib.request.urlopen(request, timeout=180) as resp:
++            status = resp.status
++            body = json.loads(resp.read().decode("utf-8"))
++    except urllib.error.HTTPError as exc:
++        status = exc.code
++        body = {"error": exc.read().decode("utf-8", "replace")[:400]}
++    elapsed = round(time.monotonic() - started, 3)
++    choice = (body.get("choices") or [{}])[0]
++    content = (choice.get("message") or {}).get("content")
++    record = {
++        "probe": name,
++        "max_tokens": max_tokens,
++        "http_status": status,
++        "elapsed_s": elapsed,
++        "finish_reason": choice.get("finish_reason"),
++        "content": content,
++        "error": body.get("error"),
++    }
++    if isinstance(content, str) and content:
++        try:
++            parsed = json.loads(content)
++            record["parsed_keys"] = sorted(parsed.keys()) if isinstance(parsed, dict) else type(parsed).__name__
++        except ValueError:
++            record["parsed_keys"] = "invalid_json"
++    return record
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--env-file", default=os.environ.get("MEM0_ENV_FILE"))
++    parser.add_argument("--model", default=None)
++    args = parser.parse_args()
++
++    env = load_env(args.env_file) if args.env_file else {}
++    base_url = env.get("LLM_BASE_URL") or os.environ["LLM_BASE_URL"]
++    api_key = env.get("LLM_API_KEY") or os.environ["LLM_API_KEY"]
++    model = args.model or env.get("MEM0_DEFAULT_LLM_MODEL") or os.environ.get("LLM_MODEL", "gpt-5-mini")
++    print(f"base_url={base_url} model={model} api_key=REDACTED", flush=True)
++
++    lax = schema_format(SCHEMA, strict=False)
++    strict = schema_format(STRICT_SCHEMA, strict=True)
++    cases = [
++        ("S1_json_schema_normal", lax, EDGE_PROMPT, 1024),
++        ("S2_json_object", {"type": "json_object"}, "以 JSON 对象返回重复事实与矛盾事实的下标列表。", 1024),
++        ("S3_json_schema_ignores_prompt", lax, '只返回 {"hello": "world"}，不要返回其它字段。', 1024),
++        ("S4_json_schema_omit_required", lax, "只返回 duplicate_facts，不要返回 contradicted_facts。", 1024),
++        ("S5_json_schema_strict_omit_required", strict, "只返回 duplicate_facts，不要返回 contradicted_facts。", 1024),
++        ("S6_json_schema_truncated", lax, EDGE_PROMPT, 16),
++        ("S7_json_object_prompt_without_json_word", {"type": "json_object"}, "返回重复事实与矛盾事实的下标列表。", 64),
++    ]
++    for name, fmt, text, budget in cases:
++        record = probe(name, base_url, api_key, model, fmt, text, budget)
++        print(json.dumps(record, ensure_ascii=False), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/docs/design/graph-memory-evidence/gateway_structured_probe.txt b/docs/design/graph-memory-evidence/gateway_structured_probe.txt
+new file mode 100644
+index 00000000..f6f31dd6
+--- /dev/null
++++ b/docs/design/graph-memory-evidence/gateway_structured_probe.txt
+@@ -0,0 +1,8 @@
++base_url=https://<gateway-host>/v1 model=deepseek-v4.1-flash-1214 api_key=REDACTED
++{"probe": "S1_json_schema_normal", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.214, "finish_reason": "stop", "content": "{\"duplicate_facts\": [], \"contradicted_facts\": []}", "error": null, "parsed_keys": ["contradicted_facts", "duplicate_facts"]}
++{"probe": "S2_json_object", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.329, "finish_reason": "stop", "content": "{\"duplicate_indices\":[],\"contradiction_indices\":[]}", "error": null, "parsed_keys": ["contradiction_indices", "duplicate_indices"]}
++{"probe": "S3_json_schema_ignores_prompt", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.751, "finish_reason": "stop", "content": "{\"duplicate_facts\": [], \"contradicted_facts\": []}", "error": null, "parsed_keys": ["contradicted_facts", "duplicate_facts"]}
++{"probe": "S4_json_schema_omit_required", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.495, "finish_reason": "stop", "content": "{\"duplicate_facts\": [], \"contradicted_facts\": []}", "error": null, "parsed_keys": ["contradicted_facts", "duplicate_facts"]}
++{"probe": "S5_json_schema_strict_omit_required", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.844, "finish_reason": "stop", "content": "{\"duplicate_facts\": [], \"contradicted_facts\": []}", "error": null, "parsed_keys": ["contradicted_facts", "duplicate_facts"]}
++{"probe": "S6_json_schema_truncated", "max_tokens": 16, "http_status": 200, "elapsed_s": 1.054, "finish_reason": "length", "content": "", "error": null}
++{"probe": "S7_json_object_prompt_without_json_word", "max_tokens": 64, "http_status": 400, "elapsed_s": 0.827, "finish_reason": null, "content": null, "error": "{\"error\":{\"message\":\"Prompt must contain the word 'json' in some form to use 'response_format' of type 'json_object'. Request id: REDACTED\",\"type\":\"BadRequest\",\"param\":\"\",\"code\":\"InvalidParameter\"}}"}
 diff --git a/docs/design/graph-memory-evidence/graphiti_e2e.py b/docs/design/graph-memory-evidence/graphiti_e2e.py
 new file mode 100644
 index 00000000..b51d2893
@@ -4165,10 +4305,10 @@ index 00000000..ef6b8c8b
 +points_count=3612  indexed_vectors_count=3606  vectors.size=2048  sparse=bm25(idf)  on_disk_payload=true
 diff --git a/docs/design/graph-memory.md b/docs/design/graph-memory.md
 new file mode 100644
-index 00000000..2f0598aa
+index 00000000..7b8bb3b8
 --- /dev/null
 +++ b/docs/design/graph-memory.md
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,799 @@
 +# graph-memory 设计（mem0 自托管记忆：Graphiti 旁路图检索）
 +
 +| 项 | 值 |
@@ -4578,8 +4718,12 @@ index 00000000..2f0598aa
 +| `json_schema`（默认） | 原生 `json_schema`（`response_model.model_json_schema()`，不设 `strict`） | 网关受约束解码；仍由本地校验层兜底 |
 +| `json_object` | `{"type": "json_object"}` | schema 由客户端注入 prompt（上游行为）；形状完全依赖本地校验层 |
 +
-+网关 `https://<gateway-host>/v1`（模型 `deepseek-v4.1-flash-1214`）对两种形态均返回 200；`json_schema`
-+形态下即使 prompt 要求返回不符 schema 的对象，输出仍被约束为 schema 形状。
++网关 `https://<gateway-host>/v1`（模型 `deepseek-v4.1-flash-1214`）的实测（E19，
++`gateway_structured_probe.py`）：两种形态均返回 200；`json_schema` 下即使 prompt 要求返回
++不符 schema 的对象（`{"hello": "world"}`）或要求省略必填字段，输出仍是 `EdgeDuplicate` 的
++完整形状；`json_object` 下模型自拟键名（`duplicate_indices` / `contradiction_indices`），形状不受
++schema 约束，且 prompt 不含 `json` 字样时网关回 400 `InvalidParameter`；`max_tokens` 过小时
++（16）网关回 200、`finish_reason=length`、`content=""`——长度受限不产生半截 JSON，而是空内容。
 +
 +`StructuredOutputClient`（`app.py`）在 `OpenAIGenericClient.generate_response` 之上：
 +
@@ -4610,7 +4754,8 @@ index 00000000..2f0598aa
 +  - `failure_counts`：按 `retry_exhausted` / `circuit_open` / `queue_overflow` / `dispatch_error` 的累计计数；
 +  - `recent_failures`：最近 20 条失败明细（`uuid`、`group_id`、`reason`、`attempts`、`error`、`at`）。
 +  `graph_failed` / `graph_dropped` 总量计数不变。
-+- 历史缺口：图桥 `GET /gaps?group_id=&scan_limit=&gap_limit=&cursor=`（只读：不建图键、不调 LLM）。
++- 历史缺口：图桥 `GET /gaps?group_id=&scan_limit=&gap_limit=&cursor=`（只读：不改写事实、不建图键、不调 LLM；
++  图键已存在且桥进程未缓存该实例时，实例装配会与 `/stats`、`/search` 同路径补写索引 DDL）。
 +  扫描口径与回填一致（`created_at` 降序 + keyset 游标），逐条与图内 episode 状态比对：
 +  `missing_episode`（图内无该 episode）/ `empty_episode`（episode 已落库但 `entity_edges` 为空）；
 +  正文为空的事实计入 `unreadable`、不进 `gaps`。计数关系 `checked == synced + missing + unreadable`；
@@ -4761,20 +4906,23 @@ index 00000000..2f0598aa
 +
 +| 文件 | 层 | 改动 |
 +| --- | --- | --- |
-+| `server/graph-bridge/app.py`（新增） | 图桥 | FastAPI 薄壳：装配 graphiti-core 客户端（LLM 用 `OpenAIGenericClient` 的 `/chat/completions` 通道，embedder 用 OpenAI 兼容 embedder 客户端）、作用域→图键映射、driver 缓存、`/episodes`（含幂等前置）、`/search`、`/stats`、`/health`、`/graph/{group_id}` |
++| `server/graph-bridge/app.py`（新增） | 图桥 | FastAPI 薄壳：装配 graphiti-core 客户端（LLM 用 `OpenAIGenericClient` 的 `/chat/completions` 通道，embedder 用 OpenAI 兼容 embedder 客户端）、作用域→图键映射、driver 缓存、`/episodes`（含幂等前置）、`/search`、`/stats`、`/health`、`/graph/{group_id}`、`/backfill`（含 `uuids` 精确补偿）、`/backfill/status`、`/gaps`（缺口扫描） |
 +| `server/graph-bridge/requirements.txt`、`Dockerfile`、`README.md`（新增） | 图桥 | 依赖固定 `graphiti-core[falkordb]==0.30.2`；镜像基于 `python:3.12-slim` |
 +| `server/docker-compose.yaml` | 部署 | 新增 `falkordb`（`mem_limit: 384m`，仅内网）与 `graph-bridge`（`mem_limit: 512m`，仅内网，`depends_on` falkordb）；`mem0` 服务透传 `MEM0_GRAPH_*` 并 `depends_on` graph-bridge（软依赖） |
 +| `server/.env.example` | 部署 | 新增图能力环境变量（默认 `MEM0_GRAPH_ENABLED=false`）。**实际做法**：`server/.env` 未新增变量——它未纳入版本控制（`.gitignore`），运行行为由 compose 的 `${MEM0_GRAPH_ENABLED:-false}` 等默认值兜底；`.env.example` 是模板与文档面 |
-+| `server/routers/graph.py`（新增） | REST | `GET /graph/stats`：图派发计数与熔断状态的只读端点（`[AC-9]`/`[AC-25]` 的判定面，§8） |
-+| `mem0/memory/graph_sync.py`（新增） | 同步 | 作用域→图键纯函数、有界队列、单 worker（线程 + 事件循环）、HTTP 客户端、重试与熔断、计数器、图分支状态值 |
++| `server/routers/graph.py`（新增） | REST | `GET /graph/stats`：图派发计数与熔断状态的只读端点，含 `failure_counts` / `recent_failures` 失败定位字段（`[AC-9]`/`[AC-25]` 的判定面，§8） |
++| `mem0/memory/graph_sync.py`（新增） | 同步 | 作用域→图键纯函数、有界队列、单 worker（线程 + 事件循环）、HTTP 客户端、重试与熔断、计数器、失败定位（`failure_counts` 按 `reason` 累计 + `recent_failures` 环形缓冲）、图分支状态值 |
 +| `mem0/configs/base.py` | 配置 | `MemoryConfig` 新增 `graph` 配置段与其默认值 |
 +| `mem0/utils/scoring.py` | 打分 | `score_and_rank` 接受 `graph_boosts`；`max_possible` 条件增长；`score_details` 输出版本分量 |
 +| `mem0/memory/main.py` | 逻辑 | 写入路径两份实现的收尾派发；`_search_vector_store` 两份实现（sync/async）调用图检索并折算加分、传入打分器，并把 `graph_status` 发布到每条结果 |
 +| `server/main.py` | REST | `DEFAULT_CONFIG` 增加 `graph` 段（读环境变量）；`score_details` 透传新键；挂载图观测路由 |
 +| `tests/memory/test_graph_sync.py`（新增） | 测试 | 图键派生、队列容量与丢弃、重试与熔断、幂等前置判据、降级与状态值 |
 +| `tests/memory/test_graph_search.py`（新增） | 测试 | 图加分折算、失效事实过滤、候选池外 id 忽略、关闭态一致，以及打分器的新增参数与分母条件增长的断言（§6.2）。**实际做法**：打分断言落在本文件，`tests/utils/test_scoring.py` 本阶段零改动——落点与既有的打分器用例（`tests/utils/test_scoring.py` 只覆盖通用打分）同层，但与本文原先的清单不一致 |
-+| `tests/test_graph_router.py`（新增） | 测试 | 图计数器只读端点：读数透传、关闭态/未派发态零读数、读数不创建派发器 |
++| `tests/test_graph_router.py`（新增） | 测试 | 图计数器只读端点：读数透传、关闭态/未派发态零读数、读数不创建派发器、失败定位字段透传 |
++| `tests/test_graph_structured_output.py`（新增） | 测试 | 结构化输出校验层：正常/单层 `properties` 包裹/缺字段/错误类型/非对象/截断/空响应的正反例、重问次数上界、`/episodes` 对 `StructuredOutputError` 返回 500 |
++| `tests/test_graph_backfill.py`（新增） | 测试 | 回填与缺口补偿：缺口计数恒等式与分页、`uuids` 精确补偿、重复补偿零重复抽取、`GET /gaps` 只读边界 |
 +| `docs/design/graph-memory-evidence/bridge_search_latency.{py,txt}`（新增） | 证据 | 图桥 `/search` 尾部分位实测的脚本与原始输出（§10 E17） |
++| `docs/design/graph-memory-evidence/gateway_structured_probe.{py,txt}`（新增） | 证据 | 网关原生结构化输出能力复测的脚本与原始输出（§10 E19） |
 +
 +接口契约保持：`/search`、`/memories`、`/memories/{id}`、`/memories/export` 的请求参数与既有响应字段全部保持；`explain` 只增键不改键。Qdrant 集合、payload schema、既有索引不变（join key 在图上，不需要新增 payload 字段）。
 +
@@ -4837,7 +4985,8 @@ index 00000000..2f0598aa
 +| E15 | 镜像体积：本机展开 `falkordb/falkordb:latest` 570MB、`zepai/graphiti:0.30.2` 582MB、`neo4j:5.26-community` 660MB；Docker Hub arm64 拉取体积 FalkorDB 206.7MB、Graphiti 192.0MB | 3.2 磁盘预算 |
 +| E16 | `graphiti_core` 版本：PyPI 最新 `graphiti-core` 0.30.2（requires_python `>=3.10,<4`），镜像内为同一版本；`Graphiti` 构造器接受 `graph_driver` / `llm_client` / `embedder` / `cross_encoder` | 依赖锁版本与客户端装配方式 |
 +| E17 | 图桥 `/search` 尾部分位（核验整改卡实测，`bridge_search_latency.py`）：第 1 轮 n=60 → `p50 0.131 / p90 0.258 / p95 0.343 / p99 0.425 / max 0.472s`；第 2 轮（图键补入实体与关系边）n=100 → `p50 0.163 / p90 0.445 / p95 0.514 / p99 0.812 / max 0.842s`，其中超 0.4s 共 14/100（14.0%），超 0.6s 4/100，超 0.8s 2/100，无超 1.0s | `timeout_seconds` 默认值取 1.0 的依据：两轮 max 均在预算内，且对 p99/max 仍有 ~19% 裕度；0.4s 只覆盖到约 p85，属「正常请求会落进超时区」 |
-+| E18 | 通道重测（上游 provider 路由变更后）：`OpenAIClient(responses.parse)` → 网关 422 `所有模型提供商均请求失败: ... 400 Bad Request from POST https://api.aimindsky.com/v1/responses，The request failed because it is missing messages parameter`（表现为 `/episodes` 500、`graph_synced` 恒为 0）；改 `OpenAIGenericClient(json_schema)` → 422 `This response_format type is unavailable now`；改 `OpenAIGenericClient(json_object)` → 通过（单条隔离事实 `/episodes` 200 `synced`，9.5s；端到端 `graph_synced` 7→8 且 `graph_failed` 无新增，图键 1 episode / 3 实体 / 2 边）。核验复测（t_5dd70a5e）：重建后桥侧对 `/responses` 的请求数为 0、`/chat/completions` 为 116，原始 `/responses` 通道的 500 已消除 | 图桥按 `OpenAIGenericClient(structured_output_mode="json_object")` 装配；E7 的通道结论作废（作废的是 E7 的选型结论，**不是**「`json_object` 兜底模式已无失败形态」）。本轮重建后的复测**证伪**了本条原先的「E7 记录的 `json_object` 长提示 `EdgeDuplicate` 校验失败在本轮端到端（含长抽取提示）未复现」这一条子结论：该形态**可复现**——重建后容器日志出现 `ERROR graphiti_core.llm_client.openai_generic_client: Error in generating LLM response: Extra data: line 1 column 847 (char 846)`（2026-09-18 02:27:13 UTC），与 E7 记录的 `Extra data: line 1 column 847` 同形；同批次另有必填字段缺失导致的 `/episodes` 500（直连 1/8，桥侧容器全程 2/43）。E7/E18 关于**通道选型**的判断（`/responses` 失效、`json_object` 可用）经复测成立，本次只修正被证伪的那一条子结论。成因、影响面与处置立场见 §5.6 |
++| E18 | 通道重测（上游 provider 路由变更后）：`OpenAIClient(responses.parse)` → 网关 422 `所有模型提供商均请求失败: ... 400 Bad Request from POST https://api.aimindsky.com/v1/responses，The request failed because it is missing messages parameter`（表现为 `/episodes` 500、`graph_synced` 恒为 0）；改 `OpenAIGenericClient(json_schema)` → 422 `This response_format type is unavailable now`；改 `OpenAIGenericClient(json_object)` → 通过（单条隔离事实 `/episodes` 200 `synced`，9.5s；端到端 `graph_synced` 7→8 且 `graph_failed` 无新增，图键 1 episode / 3 实体 / 2 边）。核验复测（t_5dd70a5e）：重建后桥侧对 `/responses` 的请求数为 0、`/chat/completions` 为 116，原始 `/responses` 通道的 500 已消除 | **该结论已被 E19 取代**（图桥现默认 `json_schema`，`json_object` 为回退）：本条记的 `json_schema` → 422 与采集时点绑定——数据采集于 2026-09-17/18、同一网关当时的上游 provider 路由刚发生变更（本条的 `/responses` 422 即由该变更引出）；E19 的 `json_schema` → 200 是 2026-12-30 对 `<gateway-host>` 当前路由的实测，两者不是同一时点的同一测量。本条仍成立的是通道选型方向（`/responses` 失效、改走 `/chat/completions`）与「`json_object` 下 `EdgeDuplicate` 校验失败可复现」；`json_schema` 的可用性与约束力以 E19 与 §5.6 为准。E7 的通道结论作废（作废的是 E7 的选型结论，**不是**「`json_object` 兜底模式已无失败形态」）。本轮重建后的复测**证伪**了本条原先的「E7 记录的 `json_object` 长提示 `EdgeDuplicate` 校验失败在本轮端到端（含长抽取提示）未复现」这一条子结论：该形态**可复现**——重建后容器日志出现 `ERROR graphiti_core.llm_client.openai_generic_client: Error in generating LLM response: Extra data: line 1 column 847 (char 846)`（2026-09-18 02:27:13 UTC），与 E7 记录的 `Extra data: line 1 column 847` 同形；同批次另有必填字段缺失导致的 `/episodes` 500（直连 1/8，桥侧容器全程 2/43）。E7/E18 关于**通道选型**的判断（`/responses` 失效、`json_object` 可用）经复测成立，本次只修正被证伪的那一条子结论。成因、影响面与处置立场见 §5.6 |
++| E19 | 网关结构化输出能力复测（`gateway_structured_probe.py`，2026-12-30，`<gateway-host>` / `deepseek-v4.1-flash-1214`，7 个场景，`max_tokens` 16–1024）：`json_schema`（EdgeDuplicate schema，不设 `strict`）→ 200 `{"duplicate_facts": [], "contradicted_facts": []}`；`json_schema` + prompt 要 `{"hello": "world"}` → 200、输出仍为 schema 形状；`json_schema` + prompt 要省略 `contradicted_facts` → 200、两键齐全（同条件加 `strict: true` 同）；`json_object` → 200、模型自拟键名 `duplicate_indices` / `contradiction_indices`；`json_object` + prompt 无 `json` 字样 → 400 `InvalidParameter`；`json_schema` + `max_tokens=16` → 200、`finish_reason=length`、`content=""` | 图桥默认 `json_schema`，`json_object` 只作网关拒绝 `json_schema` 时的回退；长度受限时输出为空 ⇒ 校验层把 `empty_response` / `malformed_json` 列为失败类别，不补空事实 |
 +
 +---
 +
@@ -15390,7 +15539,7 @@ index 00000000..a292a19f
 +  return true;
 +};
 diff --git a/server/docker-compose.yaml b/server/docker-compose.yaml
-index 7e382f7c..db0ff6bb 100644
+index 7e382f7c..d81f5ae2 100644
 --- a/server/docker-compose.yaml
 +++ b/server/docker-compose.yaml
 @@ -5,6 +5,7 @@ services:
@@ -15401,7 +15550,7 @@ index 7e382f7c..db0ff6bb 100644
      ports:
        - "8888:8000"
      env_file:
-@@ -12,26 +13,104 @@ services:
+@@ -12,26 +13,106 @@ services:
      networks:
        - mem0_network
      volumes:
@@ -15489,8 +15638,10 @@ index 7e382f7c..db0ff6bb 100644
 +      - QDRANT_HOST=${QDRANT_HOST:-qdrant}
 +      - QDRANT_PORT=${QDRANT_PORT:-6333}
 +      - QDRANT_COLLECTION_NAME=${QDRANT_COLLECTION_NAME:-memories}
-+      # 抽取管道按 OpenAI 兼容的 /chat/completions 通道装配（`response_format` 用
-+      # json_object：本机网关对 json_schema 回 422，实测见方案 §10 的 E7/E18）；
++      # 抽取管道按 OpenAI 兼容的 /chat/completions 通道装配，`response_format` 默认走网关原生
++      # json_schema（`LLM_STRUCTURED_OUTPUT_MODE` 选择，随 `.env` 注入）；网关拒绝 json_schema 时
++      # 设 `LLM_STRUCTURED_OUTPUT_MODE=json_object` 回退，两种模式共用同一层严格校验。
++      # 实测与校验层见 docs/design/graph-memory.md §5.6。
 +      # LLM_MODEL 缺省跟随后端默认 LLM 模型。
 +      - LLM_API_KEY=${LLM_API_KEY:-}
 +      - LLM_BASE_URL=${LLM_BASE_URL:-}
@@ -15510,7 +15661,7 @@ index 7e382f7c..db0ff6bb 100644
        shm_size: "128mb"
        networks:
          - mem0_network
-@@ -49,8 +128,20 @@ services:
+@@ -49,8 +130,20 @@ services:
        ports:
          - "8432:5432"
  
@@ -15531,7 +15682,7 @@ index 7e382f7c..db0ff6bb 100644
      ports:
        - "3000:3000"
      networks:
-@@ -70,6 +161,11 @@ services:
+@@ -70,6 +163,11 @@ services:
  
  volumes:
    postgres_db:
