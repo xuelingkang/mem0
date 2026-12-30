@@ -11168,10 +11168,22 @@ index e0dfb2eb..7dcff385 100644
          return result
  
 diff --git a/server/.env.example b/server/.env.example
-index 3e44034a..d4d8f006 100644
+index 3e44034a..eab01f40 100644
 --- a/server/.env.example
 +++ b/server/.env.example
-@@ -29,6 +29,63 @@ MEM0_DEFAULT_EMBEDDER_MODEL=text-embedding-3-small
+@@ -22,13 +22,74 @@ APP_DB_NAME=mem0_app
+ # Default LLM and embedder models. Provider must be in BUNDLED_*_PROVIDERS
+ # (see server/main.py). Override to pin a specific model without editing code.
+ MEM0_DEFAULT_LLM_MODEL=gpt-5-mini
+-MEM0_DEFAULT_EMBEDDER_MODEL=text-embedding-3-small
++MEM0_DEFAULT_EMBEDDER_MODEL=qwen3-embedding:4b
++EMBEDDER_BASE_URL=http://192.168.104.2:11434/v1
++EMBEDDER_API_KEY=ollama
++EMBEDDER_EMBEDDING_DIMS=2048
++QDRANT_COLLECTION_NAME=memories_qwen3_4b
+ 
+ # Anonymous telemetry. Sends a single onboarding event per install
+ # (install UUID, email domain, server version, source). No PII.
  # Set to false to opt out.
  MEM0_TELEMETRY=true
  
@@ -11213,7 +11225,7 @@ index 3e44034a..d4d8f006 100644
 +# bridge /search latency (n=100): p50 0.163 / p90 0.445 / p95 0.514 / p99 0.812 / max
 +# 0.842s, so 0.4s cut off ~14% of normal requests; a timeout is now reported as
 +# `graph_status: "timeout"` on every search result instead of silently dropping the signal.
-+MEM0_GRAPH_TIMEOUT_SECONDS=
++MEM0_GRAPH_TIMEOUT_SECONDS=30
 +# Adopt graph facts already invalidated on the graph side (default false).
 +MEM0_GRAPH_INCLUDE_INVALIDATED=
 +# Bounded dispatch queue (default 1000); overflow drops the oldest task and counts it.
@@ -11235,6 +11247,21 @@ index 3e44034a..d4d8f006 100644
  # Days of request_logs history to keep when `make prune-logs` runs.
  # Wire the prune command into cron/systemd in production.
  REQUEST_LOG_RETENTION_DAYS=30
+diff --git a/server/README.md b/server/README.md
+index 941d2601..1ffec9e9 100644
+--- a/server/README.md
++++ b/server/README.md
+@@ -20,6 +20,10 @@ cp .env.example .env
+ # Edit .env — at minimum set POSTGRES_PASSWORD and OPENAI_API_KEY
+ ```
+ 
++Mem0 and graph-bridge share the host Ollama endpoint (`EMBEDDER_BASE_URL`) and use `qwen3-embedding:4b` with 2048 dimensions. Both containers need access to the host endpoint. Set `QDRANT_COLLECTION_NAME=memories_qwen3_4b` and `MEM0_GRAPH_ENABLED=true` for the local graph deployment. LLM credentials are configured separately.
++
++Compose mounts the external volume `mem0_local_graph_47eda91acbc1` at `/var/lib/falkordb/data`. Verify the volume and the locally pinned FalkorDB image with `docker volume inspect mem0_local_graph_47eda91acbc1` and `docker compose config --images` before deployment. Use a single FalkorDB instance per volume. A service rename requires stopping the existing instance first.
++
+ ### Agent-first
+ 
+ Run one command; the terminal prints the admin email, password, and first API key.
 diff --git a/server/alembic/versions/007_create_dream_tables.py b/server/alembic/versions/007_create_dream_tables.py
 new file mode 100644
 index 00000000..4767641e
@@ -15241,7 +15268,7 @@ index 00000000..a292a19f
 +  return true;
 +};
 diff --git a/server/docker-compose.yaml b/server/docker-compose.yaml
-index 7e382f7c..2c21979b 100644
+index 7e382f7c..db0ff6bb 100644
 --- a/server/docker-compose.yaml
 +++ b/server/docker-compose.yaml
 @@ -5,6 +5,7 @@ services:
@@ -15252,7 +15279,7 @@ index 7e382f7c..2c21979b 100644
      ports:
        - "8888:8000"
      env_file:
-@@ -12,26 +13,103 @@ services:
+@@ -12,26 +13,104 @@ services:
      networks:
        - mem0_network
      volumes:
@@ -15271,7 +15298,7 @@ index 7e382f7c..2c21979b 100644
 +        required: false
      command: >
 -      sh -c "rm -rf /app/packages && pip install -q --force-reinstall --no-deps mem0ai && alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000 --reload"
-+      sh -c "rm -rf /usr/local/lib/python3.12/site-packages/mem0 && cp -r /opt/mem0-src /usr/local/lib/python3.12/site-packages/mem0 && alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port 8000"
++      sh -c "rm -rf /usr/local/lib/python3.12/site-packages/mem0 && cp -r /opt/mem0-src /usr/local/lib/python3.12/site-packages/mem0 && alembic upgrade head && exec uvicorn main:app --host 0.0.0.0 --port 8000"
      environment:
        - PYTHONDONTWRITEBYTECODE=1
        - PYTHONUNBUFFERED=1
@@ -15314,15 +15341,16 @@ index 7e382f7c..2c21979b 100644
 +      - MEM0_GRAPH_CIRCUIT_COOLDOWN_SECONDS=${MEM0_GRAPH_CIRCUIT_COOLDOWN_SECONDS:-}
 +      - MEM0_GRAPH_REQUEST_TIMEOUT_SECONDS=${MEM0_GRAPH_REQUEST_TIMEOUT_SECONDS:-}
 +
-+  falkordb:
-+    image: falkordb/falkordb:latest
++  falkordb-local-8e743e2d01f9:
++    image: mem0-falkordb:sha256-f965a34444aee2af98282e9f4b7b8f20b061d732dbf52a97aa94da8de0f1afbb
++    pull_policy: never
 +    restart: unless-stopped
 +    networks:
 +      - mem0_network
 +    # Internal-only: no host port published (the graph is reached through the bridge).
-+    mem_limit: 384m
++    mem_limit: 1g
 +    volumes:
-+      - falkordb_data:/data
++      - graph_data:/var/lib/falkordb/data
 +
 +  graph-bridge:
 +    build: ./graph-bridge
@@ -15333,7 +15361,7 @@ index 7e382f7c..2c21979b 100644
 +    env_file:
 +      - .env
 +    environment:
-+      - FALKORDB_HOST=falkordb
++      - FALKORDB_HOST=falkordb-local-8e743e2d01f9
 +      - FALKORDB_PORT=6379
 +      # 存量回填的数据面：回填直读事实主存（Qdrant），读面口径与 mem0 侧一致。
 +      - QDRANT_HOST=${QDRANT_HOST:-qdrant}
@@ -15351,7 +15379,7 @@ index 7e382f7c..2c21979b 100644
 +      - EMBEDDER_DIMS=${EMBEDDER_EMBEDDING_DIMS:-2048}
 +      - SEMAPHORE_LIMIT=1
 +    depends_on:
-+      - falkordb
++      - falkordb-local-8e743e2d01f9
  
    postgres:
        image: pgvector/pgvector:pg17
@@ -15360,7 +15388,7 @@ index 7e382f7c..2c21979b 100644
        shm_size: "128mb"
        networks:
          - mem0_network
-@@ -49,8 +127,20 @@ services:
+@@ -49,8 +128,20 @@ services:
        ports:
          - "8432:5432"
  
@@ -15381,13 +15409,15 @@ index 7e382f7c..2c21979b 100644
      ports:
        - "3000:3000"
      networks:
-@@ -70,6 +160,9 @@ services:
+@@ -70,6 +161,11 @@ services:
  
  volumes:
    postgres_db:
 +  mem0_history:
 +  qdrant_data:
-+  falkordb_data:
++  graph_data:
++    external: true
++    name: mem0_local_graph_47eda91acbc1
  
  networks:
    mem0_network:
@@ -15869,7 +15899,7 @@ index 00000000..8a0a5c69
 +CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 diff --git a/server/graph-bridge/README.md b/server/graph-bridge/README.md
 new file mode 100644
-index 00000000..7245ee1f
+index 00000000..56bc7b9e
 --- /dev/null
 +++ b/server/graph-bridge/README.md
 @@ -0,0 +1,105 @@
@@ -15937,7 +15967,7 @@ index 00000000..7245ee1f
 +| --- | --- | --- |
 +| `FALKORDB_HOST` / `FALKORDB_PORT` | `falkordb` / `6379` | 图库地址 |
 +| `QDRANT_HOST` / `QDRANT_PORT` | `qdrant` / `6333` | 事实主存地址（回填读取用；与 mem0 侧 `QDRANT_*` 同源） |
-+| `QDRANT_COLLECTION_NAME` | `memories` | 事实主存集合名（本部署为 `memories_2048`） |
++| `QDRANT_COLLECTION_NAME` | `memories` | 事实主存集合名（本部署为 `memories_qwen3_4b`，使用宿主机 Ollama 的 `qwen3-embedding:4b`，2048 维） |
 +| `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 空 / 空 / `gpt-5-mini` | 抽取管道使用的 LLM（走 OpenAI 兼容的 `/chat/completions` 结构化输出通道） |
 +| `EMBEDDER_API_KEY` / `EMBEDDER_BASE_URL` / `EMBEDDER_MODEL` / `EMBEDDER_DIMS` | 回落 `LLM_*` / `text-embedding-3-small` / `1024` | 事实向量化用的 embedder |
 +| `SEMAPHORE_LIMIT` | `1` | 并发上限，默认串行入图 |
@@ -16934,7 +16964,7 @@ index 00000000..9c4bff10
 +fastapi>=0.115.0
 +uvicorn[standard]>=0.30.0
 diff --git a/server/main.py b/server/main.py
-index 20059fb8..ec8017d9 100644
+index 26c952ef..7f71ad15 100644
 --- a/server/main.py
 +++ b/server/main.py
 @@ -1,13 +1,18 @@
@@ -16979,7 +17009,7 @@ index 20059fb8..ec8017d9 100644
  OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 +OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL")
  HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/app/history/history.db")
- DEFAULT_LLM_MODEL = os.environ.get("MEM0_DEFAULT_LLM_MODEL", "gpt-5-mini")
+ DEFAULT_LLM_MODEL = os.environ.get("MEM0_DEFAULT_LLM_MODEL", "gpt-6-luna")
  DEFAULT_EMBEDDER_MODEL = os.environ.get("MEM0_DEFAULT_EMBEDDER_MODEL", "text-embedding-3-small")
  
 +# LLM 与 embedder 可分别对接不同 provider（各自独立 key/base_url）。
