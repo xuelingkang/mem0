@@ -84,7 +84,9 @@ def graph_stats(_auth=Depends(verify_auth)) -> Dict[str, Any]:
     """图派发计数与熔断状态（只读快照）。
 
     返回 `enabled`（总开关）、`timeout_seconds`（生效的图检索预算，超时因此可解释）、
-    五项 `graph_*` 计数，以及熔断状态、连续失败数与队列当前长度。
+    五项 `graph_*` 计数、熔断状态、连续失败数与队列当前长度，以及 `failure_counts`
+    （按原因累计）与 `recent_failures`（最近失败明细：原因、memory id、图键、尝试次数、
+    错误摘要），使重试耗尽与熔断丢弃可定位到具体事实。
     """
     memory = _require_memory()
 
@@ -99,6 +101,8 @@ def graph_stats(_auth=Depends(verify_auth)) -> Dict[str, Any]:
         "queue_size": int(stats.get("queue_size", 0)),
     }
     payload.update({key: int(stats.get(key, 0)) for key in COUNTER_KEYS})
+    payload["failure_counts"] = dict(stats.get("failure_counts") or {})
+    payload["recent_failures"] = list(stats.get("recent_failures") or [])
     return payload
 
 

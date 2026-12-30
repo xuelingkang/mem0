@@ -306,3 +306,118 @@ class TestDispatchQueue:
         sync = GraphSync(GraphConfig(enabled=True), client=_CountingClient())
         sync._queue = _BrokenQueue()  # type: ignore[assignment] - 注入一个恒定溢出/为空的队列
         assert sync.dispatch("m1", "text", None, "mem0_test_graph_a") is False
+
+
+class TestFailureLedger:
+    """[AC-2] 重试耗尽与熔断丢弃可定位到具体 memory id、图键、尝试次数与错误摘要。"""
+
+    def _task(self, uuid="m1", group_id="mem0_test_graph_a"):
+        return {"uuid": uuid, "group_id": group_id, "text": "t"}
+
+    def test_retry_exhaustion_records_uuid_group_attempts_and_error(self):
+        import asyncio
+
+        client = _CountingClient(failures=99)
+        sync = GraphSync(
+            GraphConfig(enabled=True, max_retries=2, retry_backoff_seconds=0.0, circuit_breaker_failures=5),
+            client=client,
+        )
+        try:
+            asyncio.run(sync._sync_one(self._task()))
+            stats = sync.stats()
+            assert stats["graph_failed"] == 1
+            assert stats["failure_counts"]["retry_exhausted"] == 1
+            entry = stats["recent_failures"][-1]
+            assert entry["uuid"] == "m1"
+            assert entry["group_id"] == "mem0_test_graph_a"
+            assert entry["reason"] == "retry_exhausted"
+            assert entry["attempts"] == 3  # max_retries=2 → 1 次尝试 + 2 次重试
+            assert "bridge down" in entry["error"]
+            assert entry["at"]
+        finally:
+            sync.close()
+
+    def test_circuit_open_drop_is_recorded_with_its_reason(self):
+        import asyncio
+
+        client = _CountingClient()
+        sync = GraphSync(
+            GraphConfig(enabled=True, circuit_breaker_failures=1, circuit_cooldown_seconds=60.0),
+            client=client,
+        )
+        try:
+            sync._consecutive_failures = 5
+            sync._circuit_open_until = time.monotonic() + 30
+            asyncio.run(sync._sync_one(self._task(uuid="m2")))
+            stats = sync.stats()
+            assert client.calls == []
+            assert stats["graph_dropped"] == 1
+            assert stats["failure_counts"]["circuit_open"] == 1
+            entry = stats["recent_failures"][-1]
+            assert (entry["uuid"], entry["group_id"], entry["reason"]) == ("m2", "mem0_test_graph_a", "circuit_open")
+        finally:
+            sync.close()
+
+    def test_queue_overflow_records_the_dropped_task(self, monkeypatch):
+        sync = GraphSync(GraphConfig(enabled=True, queue_size=2), client=_CountingClient())
+        monkeypatch.setattr(sync, "start", lambda: None)
+        try:
+            for index in range(3):
+                sync.dispatch(f"m{index}", "text", None, "mem0_test_graph_a")
+            stats = sync.stats()
+            assert stats["graph_dropped"] == 1
+            assert stats["failure_counts"]["queue_overflow"] == 1
+            entry = stats["recent_failures"][-1]
+            assert (entry["uuid"], entry["group_id"], entry["reason"]) == ("m0", "mem0_test_graph_a", "queue_overflow")
+        finally:
+            sync.close()
+
+    def test_failure_records_are_bounded_while_counts_keep_accumulating(self):
+        import asyncio
+
+        sync = GraphSync(
+            GraphConfig(enabled=True, circuit_breaker_failures=1, circuit_cooldown_seconds=60.0),
+            client=_CountingClient(),
+        )
+        try:
+            sync._circuit_open_until = time.monotonic() + 60
+            for index in range(25):
+                asyncio.run(sync._sync_one(self._task(uuid=f"m{index}")))
+            stats = sync.stats()
+            assert stats["failure_counts"]["circuit_open"] == 25
+            assert len(stats["recent_failures"]) == 20
+            # 环形缓冲保留最近 20 条：最后一条是 m24。
+            assert stats["recent_failures"][-1]["uuid"] == "m24"
+        finally:
+            sync.close()
+
+    def test_write_path_dispatch_is_unaffected_by_a_failing_bridge(self):
+        """写入路径的清理语义：桥故障只进失败记录，正文记录与调用返回不受影响。"""
+
+        import copy
+
+        from mem0.memory.main import _dispatch_graph_sync
+
+        class _FailingClient(_CountingClient):
+            def post_episode(self, payload):
+                raise RuntimeError("bridge down")
+
+        graph_config = GraphConfig(enabled=True, max_retries=0, retry_backoff_seconds=0.0)
+        sync = GraphSync(graph_config, client=_FailingClient())
+        memory = SimpleNamespace(config=MemoryConfig(graph=graph_config), _graph_sync=sync)
+        records = [["m1", "正文", [0.1], {"created_at": "2026-12-30T00:00:00+00:00"}]]
+        snapshot = copy.deepcopy(records)
+        try:
+            _dispatch_graph_sync(memory, records, {"user_id": "test_graph_a"})
+            assert records == snapshot
+            for _ in range(50):
+                if sync.stats()["recent_failures"]:
+                    break
+                time.sleep(0.05)
+            stats = sync.stats()
+            assert stats["graph_dispatched"] == 1
+            assert stats["graph_failed"] == 1
+            assert stats["recent_failures"][-1]["uuid"] == "m1"
+            assert stats["recent_failures"][-1]["reason"] == "retry_exhausted"
+        finally:
+            sync.close()

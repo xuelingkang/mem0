@@ -6,7 +6,7 @@
 | 职责 | 入口 | 关键约束 |
 | --- | --- | --- |
 | 作用域 → 图键 | `derive_group_id` | 纯函数，写入派发与检索查询共用同一来源 |
-| 事实入图 | `GraphSync.dispatch` / `GraphSync` 的串行 worker | 内存队列投递 O(1) 且不抛异常；失败重试、连续失败熔断 |
+| 事实入图 | `GraphSync.dispatch` / `GraphSync` 的串行 worker | 内存队列投递 O(1) 且不抛异常；失败重试、连续失败熔断、失败明细可定位 |
 | 图检索与折算 | `search_graph_facts` / `compute_graph_boosts` | 硬超时预算；纯函数折算，不依赖 LLM |
 | 图分支状态 | `search_graph_facts_with_status` 的状态值 | 超时 / 故障 / 未命中 / 关闭互不同形，随检索结果发布 |
 
@@ -14,7 +14,9 @@
 
 * **降级**：图桥不可用时写入与检索照常，图分支按「本次无图信号」处理——派发失败只记
   计数器，图检索异常/超时一律返回空事实。降级本身的可见面是状态值、计数器与日志：
-  调用方从响应里的 `graph_status` 就能区分「图确实没贡献」与「图没答上来」。
+  调用方从响应里的 `graph_status` 就能区分「图确实没贡献」与「图没答上来」；派发侧的
+  失败原因（重试耗尽 / 熔断丢弃 / 队列溢出）与对应 memory id、图键记在 `stats()` 的
+  `recent_failures` 与 `failure_counts` 里，离线漏同步可由图桥 `GET /gaps` 按作用域定位。
 * **写路径零阻塞**：`dispatch` 只做一次内存入队；HTTP 调用发生在独立线程的事件循环里，
   与 FastAPI 的请求线程池互不占用。
 
@@ -31,6 +33,7 @@ import queue
 import re
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -63,6 +66,23 @@ GRAPH_STATUS_ERROR = "error"  # 图桥在预算内失败（连接失败 / 非 2x
 
 # 入队的最大尝试次数：队列被并发排空时的兜底上界，保证派发是 O(1) 且必然返回。
 _QUEUE_PUSH_ATTEMPTS = 8
+
+# 失败记录：`stats()` 暴露最近若干条失败与按原因的累计计数，使「重试耗尽 / 熔断丢弃 /
+# 队列溢出」可定位到具体 memory id 与图键（计数器只给总量，日志只给发生时刻）。
+_FAILURE_RECENT_MAX = 20
+_FAILURE_ERROR_CHARS = 200
+
+# `recent_failures[].reason` 与 `failure_counts` 的取值。
+FAILURE_RETRY_EXHAUSTED = "retry_exhausted"  # 重试耗尽：单条 episode 全部尝试失败
+FAILURE_CIRCUIT_OPEN = "circuit_open"  # 熔断冷却窗口内被丢弃
+FAILURE_QUEUE_OVERFLOW = "queue_overflow"  # 队列满被丢弃（最旧任务或被拒的新任务）
+FAILURE_DISPATCH_ERROR = "dispatch_error"  # 派发路径自身异常
+FAILURE_REASONS = (
+    FAILURE_RETRY_EXHAUSTED,
+    FAILURE_CIRCUIT_OPEN,
+    FAILURE_QUEUE_OVERFLOW,
+    FAILURE_DISPATCH_ERROR,
+)
 
 
 def sanitize_group_id(value: Any) -> str:
@@ -274,21 +294,49 @@ class GraphSync:
         self._circuit_open_until = 0.0
         self._worker: Optional[threading.Thread] = None
         self._stopping = threading.Event()
+        self._failures: "deque[Dict[str, Any]]" = deque(maxlen=_FAILURE_RECENT_MAX)
+        self._failure_counts: Dict[str, int] = {reason: 0 for reason in FAILURE_REASONS}
 
     # ------------------------------------------------------------------ counters
 
     def stats(self) -> Dict[str, Any]:
-        """返回派发计数与熔断状态（`/stats` 与测试的观测面）。"""
+        """返回派发计数、熔断状态与失败定位信息（`/stats` 与测试的观测面）。
+
+        `recent_failures` 是最近若干条失败的明细（原因、uuid、图键、尝试次数、错误摘要），
+        `failure_counts` 是按 `reason` 的累计计数。
+        """
         with self._lock:
             snapshot = dict(self._counters)
             snapshot["circuit_open"] = self._circuit_open_until > time.monotonic()
             snapshot["queue_size"] = self._queue.qsize()
             snapshot["consecutive_failures"] = self._consecutive_failures
+            snapshot["recent_failures"] = list(self._failures)
+            snapshot["failure_counts"] = dict(self._failure_counts)
         return snapshot
 
     def _bump(self, key: str, amount: int = 1) -> None:
         with self._lock:
             self._counters[key] = self._counters.get(key, 0) + amount
+
+    def _record_failure(
+        self,
+        task: Optional[Dict[str, Any]],
+        reason: str,
+        attempts: int = 0,
+        error: str = "",
+    ) -> None:
+        """记一条可定位的失败：原因、memory id、图键、尝试次数与错误摘要。"""
+        entry = {
+            "uuid": (task or {}).get("uuid"),
+            "group_id": (task or {}).get("group_id"),
+            "reason": reason,
+            "attempts": attempts,
+            "error": str(error)[:_FAILURE_ERROR_CHARS],
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        with self._lock:
+            self._failures.append(entry)
+            self._failure_counts[reason] = self._failure_counts.get(reason, 0) + 1
 
     # ------------------------------------------------------------------ dispatch
 
@@ -315,12 +363,14 @@ class GraphSync:
                     break
                 except queue.Full:
                     try:
-                        self._queue.get_nowait()
-                        self._bump("graph_dropped")
+                        dropped = self._queue.get_nowait()
                     except queue.Empty:
                         continue
+                    self._bump("graph_dropped")
+                    self._record_failure(dropped, FAILURE_QUEUE_OVERFLOW)
             else:
                 self._bump("graph_dropped")
+                self._record_failure(task, FAILURE_QUEUE_OVERFLOW)
                 return False
             self._bump("graph_dispatched")
             self.start()
@@ -328,6 +378,7 @@ class GraphSync:
         except Exception as exc:  # noqa: BLE001 - 派发失败不得影响写入结果
             logger.warning("Graph dispatch failed for %s: %s", memory_id, exc)
             self._bump("graph_dropped")
+            self._record_failure(task, FAILURE_DISPATCH_ERROR, error=str(exc))
             return False
 
     # ------------------------------------------------------------------ worker
@@ -396,14 +447,17 @@ class GraphSync:
         """投递单条 episode，带重试；冷却窗口内的任务直接丢弃并计数（设计 §5.2）。"""
         if self._circuit_is_open():
             self._bump("graph_dropped")
+            self._record_failure(task, FAILURE_CIRCUIT_OPEN)
             return
         attempts = self.config.max_retries + 1
+        last_error = ""
         for attempt in range(attempts):
             if attempt > 0:
                 await asyncio.sleep(attempt * self.config.retry_backoff_seconds)
             try:
                 result = await asyncio.to_thread(self._client.post_episode, task)
             except Exception as exc:  # noqa: BLE001 - 非 2xx / 连接失败 / 超时一律视为失败
+                last_error = str(exc)
                 logger.debug("Graph episode sync attempt %d failed: %s", attempt + 1, exc)
                 continue
             self._register_success()
@@ -411,6 +465,13 @@ class GraphSync:
             self._bump("graph_already_synced" if status == "already_synced" else "graph_synced")
             return
         self._bump("graph_failed")
+        self._record_failure(task, FAILURE_RETRY_EXHAUSTED, attempts=attempts, error=last_error)
+        logger.warning(
+            "Graph sync failed for %s after %d attempts: %s",
+            task.get("uuid"),
+            attempts,
+            last_error,
+        )
         self._register_failure()
 
     def close(self) -> None:

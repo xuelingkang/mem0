@@ -69,6 +69,16 @@ def _client(memory):
 
 class TestGraphStats:
     def test_counters_are_passed_through(self):
+        failures = [
+            {
+                "uuid": "m1",
+                "group_id": "mem0_test_graph_a",
+                "reason": "retry_exhausted",
+                "attempts": 4,
+                "error": "bridge down",
+                "at": "2026-12-30T00:00:00+00:00",
+            }
+        ]
         sync = _SyncStub(
             graph_dispatched=5,
             graph_synced=3,
@@ -78,6 +88,8 @@ class TestGraphStats:
             consecutive_failures=1,
             queue_size=4,
             circuit_open=True,
+            failure_counts={"retry_exhausted": 1, "circuit_open": 2},
+            recent_failures=failures,
         )
         client = _client(_memory(True, sync, timeout_seconds=0.8))
         try:
@@ -94,7 +106,18 @@ class TestGraphStats:
             assert body["queue_size"] == 4
             assert body["enabled"] is True
             assert body["timeout_seconds"] == 0.8
+            assert body["failure_counts"] == {"retry_exhausted": 1, "circuit_open": 2}
+            assert body["recent_failures"] == failures
             assert sync.stats_calls == 1
+        finally:
+            client._patcher.stop()
+
+    def test_failure_locators_default_to_empty_when_nothing_failed(self):
+        client = _client(_memory(True, _SyncStub()))
+        try:
+            body = client.get("/graph/stats").json()
+            assert body["failure_counts"] == {}
+            assert body["recent_failures"] == []
         finally:
             client._patcher.stop()
 
