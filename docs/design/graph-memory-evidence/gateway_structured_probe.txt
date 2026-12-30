@@ -1,4 +1,4 @@
-base_url=https://<gateway-host>/v1 model=deepseek-v4.1-flash-1214 api_key=REDACTED
+base_url=REDACTED model=deepseek-v4.1-flash-1214 api_key=REDACTED
 {"probe": "S1_json_schema_normal", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.214, "finish_reason": "stop", "content": "{\"duplicate_facts\": [], \"contradicted_facts\": []}", "error": null, "parsed_keys": ["contradicted_facts", "duplicate_facts"]}
 {"probe": "S2_json_object", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.329, "finish_reason": "stop", "content": "{\"duplicate_indices\":[],\"contradiction_indices\":[]}", "error": null, "parsed_keys": ["contradiction_indices", "duplicate_indices"]}
 {"probe": "S3_json_schema_ignores_prompt", "max_tokens": 1024, "http_status": 200, "elapsed_s": 2.751, "finish_reason": "stop", "content": "{\"duplicate_facts\": [], \"contradicted_facts\": []}", "error": null, "parsed_keys": ["contradicted_facts", "duplicate_facts"]}
