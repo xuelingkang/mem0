@@ -26,6 +26,7 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from mem0.utils import bm25_tokenization as bm25_text
 from mem0.vector_stores.qdrant import Qdrant
 
 
@@ -205,6 +206,79 @@ class TestQdrant(unittest.TestCase):
         for point in points:
             self.assertEqual(point.vector["bm25"].indices, [7])
             self.assertEqual(point.vector["bm25"].values, [0.9])
+
+    def test_insert_stamps_bm25_encoding_metadata(self):
+        """写入时稀疏向量与编码版本、源文本摘要一起落盘，中文先经 jieba 切词。"""
+        self.qdrant._has_bm25_slot = True
+        encoder_mock = MagicMock()
+        encoder_mock.embed.return_value = iter(
+            [MagicMock(indices=MagicMock(tolist=lambda: [4]), values=MagicMock(tolist=lambda: [0.7]))]
+        )
+        self.qdrant._bm25_encoder = encoder_mock
+        text = "容器重启后重新挂载数据卷"
+
+        self.qdrant.insert(
+            vectors=[[0.1, 0.2]],
+            payloads=[{"data": text, "text_lemmatized": text, "user_id": "u1"}],
+            ids=[str(uuid.uuid4())],
+        )
+
+        called_text = encoder_mock.embed.call_args[0][0][0]
+        self.assertNotEqual(called_text, text)
+        self.assertIn("挂载", called_text.split(" "))
+        payload = self.client_mock.upsert.call_args[1]["points"][0].payload
+        self.assertEqual(payload[bm25_text.BM25_ENCODING_FIELD], bm25_text.BM25_ENCODING_VERSION)
+        self.assertEqual(payload[bm25_text.BM25_SOURCE_HASH_FIELD], bm25_text.source_hash(text))
+        self.assertEqual(payload["data"], text)
+
+    def test_keyword_search_restricts_to_current_encoding(self):
+        """关键词查询只认同版本编码的点：版本条件并入既有过滤条件。"""
+        self.qdrant._has_bm25_slot = True
+        encoder_mock = MagicMock()
+        encoder_mock.embed.return_value = iter(
+            [MagicMock(indices=MagicMock(tolist=lambda: [2]), values=MagicMock(tolist=lambda: [0.5]))]
+        )
+        self.qdrant._bm25_encoder = encoder_mock
+        self.client_mock.query_points.return_value = MagicMock(points=[])
+
+        self.qdrant.keyword_search("衰减开关", top_k=5, filters={"user_id": "u1"})
+
+        query_filter = self.client_mock.query_points.call_args.kwargs["query_filter"]
+        encoding = [
+            c
+            for c in query_filter.must
+            if isinstance(c, FieldCondition) and c.key == bm25_text.BM25_ENCODING_FIELD
+        ]
+        self.assertEqual(len(encoding), 1)
+        self.assertEqual(encoding[0].match.value, bm25_text.BM25_ENCODING_VERSION)
+        self.assertTrue(
+            any(isinstance(c, FieldCondition) and c.key == "user_id" for c in query_filter.must)
+        )
+
+    def test_keyword_search_without_filters_still_restricts_encoding(self):
+        self.qdrant._has_bm25_slot = True
+        encoder_mock = MagicMock()
+        encoder_mock.embed.return_value = iter(
+            [MagicMock(indices=MagicMock(tolist=lambda: [2]), values=MagicMock(tolist=lambda: [0.5]))]
+        )
+        self.qdrant._bm25_encoder = encoder_mock
+        self.client_mock.query_points.return_value = MagicMock(points=[])
+
+        self.qdrant.keyword_search("衰减开关", top_k=5)
+
+        query_filter = self.client_mock.query_points.call_args.kwargs["query_filter"]
+        self.assertEqual(len(query_filter.must), 1)
+        self.assertEqual(query_filter.must[0].key, bm25_text.BM25_ENCODING_FIELD)
+
+    def test_missing_jieba_disables_bm25_encoder(self):
+        """缺 jieba 时编码器保持不可用，关键词一路退回纯向量，不按另一套规则写索引。"""
+        self.qdrant._bm25_encoder = None
+        with patch.object(bm25_text, "tokenizer_available", return_value=False):
+            with self.assertLogs("mem0.vector_stores.qdrant", level="WARNING") as cm:
+                result = self.qdrant._get_bm25_encoder()
+        self.assertIsNone(result)
+        self.assertIs(self.qdrant._bm25_encoder, False)
+        self.assertIn("jieba", "\n".join(cm.output))
 
     def test_search(self):
         vectors = [[0.1, 0.2]]

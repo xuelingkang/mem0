@@ -21,6 +21,9 @@ httpx>=0.28.0
 # backfill both need the encoder; the `Qdrant/bm25` model is fetched on first use into
 # FASTEMBED_CACHE_PATH, so pre-warm it before a backfill run (docs/design/bm25-hybrid.md §5).
 fastembed>=0.3.1
+# BM25 text preparation splits Chinese runs with jieba before fastembed tokenizes;
+# without jieba the encoder stays disabled and keyword scoring degrades to dense-only.
+jieba>=0.42.1
 
 # Auth & database (Phase 1)
 sqlalchemy>=2.0,<3.0

@@ -27,6 +27,7 @@ from qdrant_client.models import (
     VectorParams,
 )
 
+from mem0.utils import bm25_tokenization as bm25_text
 from mem0.vector_stores.base import VectorStoreBase
 
 logger = logging.getLogger(__name__)
@@ -108,8 +109,20 @@ class Qdrant(VectorStoreBase):
         self.create_col(embedding_model_dims, on_disk)
 
     def _get_bm25_encoder(self):
-        """Lazy-load the BM25 sparse text encoder (fastembed)."""
+        """Lazy-load the BM25 sparse text encoder (fastembed).
+
+        BM25 text preparation needs jieba to split Chinese runs; without it the
+        encoder stays unavailable and keyword scoring degrades to pure dense
+        retrieval instead of indexing text with a different tokenization rule.
+        """
         if self._bm25_encoder is None:
+            if not bm25_text.tokenizer_available():
+                logger.warning(
+                    "jieba not installed - BM25 keyword search disabled. "
+                    'Install it with: pip install "mem0ai[extras]"'
+                )
+                self._bm25_encoder = False  # sentinel: tried and failed
+                return None
             try:
                 from fastembed import SparseTextEmbedding
                 self._bm25_encoder = SparseTextEmbedding(model_name="Qdrant/bm25")
@@ -126,16 +139,20 @@ class Qdrant(VectorStoreBase):
         return self._bm25_encoder if self._bm25_encoder is not False else None
 
     def _encode_bm25(self, text: str) -> SparseVector | None:
-        """Encode text into a BM25 sparse vector."""
+        """Encode text into a BM25 sparse vector (shared by writes and queries)."""
         encoder = self._get_bm25_encoder()
         if encoder is None:
             return None
         try:
-            results = list(encoder.embed([text]))
+            results = list(encoder.embed([bm25_text.prepare_bm25_text(text)]))
             if results:
                 sparse = results[0]
+                indices = sparse.indices.tolist()
+                # 文本全是停用词时编码结果为空，按不可用处理，不发空稀疏查询
+                if not indices:
+                    return None
                 return SparseVector(
-                    indices=sparse.indices.tolist(),
+                    indices=indices,
                     values=sparse.values.tolist(),
                 )
         except Exception as e:
@@ -205,10 +222,15 @@ class Qdrant(VectorStoreBase):
             "source_memory_ids",
         ]
         datetime_fields = ["created_at", "valid_at", "invalid_at", "last_accessed"]
+        # `bm25_encoding` is matched by exact integer value in keyword_search, so it takes
+        # an integer index; a keyword index would not cover integer payload values.
+        integer_fields = [bm25_text.BM25_ENCODING_FIELD]
 
         for field, field_schema in ((f, "keyword") for f in keyword_fields):
             self._create_payload_index(field, field_schema)
         for field, field_schema in ((f, "datetime") for f in datetime_fields):
+            self._create_payload_index(field, field_schema)
+        for field, field_schema in ((f, "integer") for f in integer_fields):
             self._create_payload_index(field, field_schema)
 
     def _create_payload_index(self, field: str, field_schema: str):
@@ -252,7 +274,8 @@ class Qdrant(VectorStoreBase):
                 encoder = self._get_bm25_encoder()
                 if encoder is not None:
                     try:
-                        sparse_results = list(encoder.embed(texts_for_bm25))
+                        prepared_texts = [bm25_text.prepare_bm25_text(text) for text in texts_for_bm25]
+                        sparse_results = list(encoder.embed(prepared_texts))
                         if len(sparse_results) != len(texts_for_bm25):
                             logger.warning(
                                 f"BM25 batch returned {len(sparse_results)} results for "
@@ -280,6 +303,14 @@ class Qdrant(VectorStoreBase):
             named_vectors = {"": vector}
             if self._has_bm25_slot and bm25_sparse_vectors[idx] is not None:
                 named_vectors["bm25"] = bm25_sparse_vectors[idx]
+                # 编码版本与源文本摘要随稀疏向量一起写进 payload：查询按版本过滤，
+                # 回填按二者判断该点是否已按当前规则编码。
+                source_text = payload.get("text_lemmatized") or payload.get("data", "")
+                payload = {
+                    **payload,
+                    bm25_text.BM25_ENCODING_FIELD: bm25_text.BM25_ENCODING_VERSION,
+                    bm25_text.BM25_SOURCE_HASH_FIELD: bm25_text.source_hash(source_text),
+                }
 
             points.append(PointStruct(id=point_id, vector=named_vectors, payload=payload))
 
@@ -511,6 +542,7 @@ class Qdrant(VectorStoreBase):
 
         try:
             query_filter = self._create_filter(filters) if filters else None
+            query_filter = self._with_encoding_filter(query_filter)
             hits = self.client.query_points(
                 collection_name=self.collection_name,
                 query=sparse_query,
@@ -522,6 +554,25 @@ class Qdrant(VectorStoreBase):
         except Exception as e:
             logger.debug(f"BM25 keyword search failed: {e}")
             return None
+
+    @staticmethod
+    def _with_encoding_filter(query_filter: Optional[Filter]) -> Filter:
+        """把「编码版本等于当前版本」并入关键词查询的过滤条件。
+
+        旧版本编码（或未回填）的点不在这条必须条件里，关键词一路因此只给同版本
+        稀疏向量打分，不会出现两套分词的结果混在同一个分数里。
+        """
+        condition = FieldCondition(
+            key=bm25_text.BM25_ENCODING_FIELD,
+            match=MatchValue(value=bm25_text.BM25_ENCODING_VERSION),
+        )
+        if query_filter is None:
+            return Filter(must=[condition])
+        return Filter(
+            must=[*(query_filter.must or []), condition],
+            should=query_filter.should,
+            must_not=query_filter.must_not,
+        )
 
     def delete(self, vector_id: int):
         """
@@ -560,6 +611,11 @@ class Qdrant(VectorStoreBase):
                     sparse = self._encode_bm25(text_for_bm25)
                     if sparse is not None:
                         named_vectors["bm25"] = sparse
+                        payload = {
+                            **payload,
+                            bm25_text.BM25_ENCODING_FIELD: bm25_text.BM25_ENCODING_VERSION,
+                            bm25_text.BM25_SOURCE_HASH_FIELD: bm25_text.source_hash(text_for_bm25),
+                        }
             point = PointStruct(id=vector_id, vector=named_vectors, payload=payload)
             # One write keeps the vector and payload of concurrent updates together. update_only
             # (Qdrant 1.17+) never creates a point; older servers and clients upsert as before.
